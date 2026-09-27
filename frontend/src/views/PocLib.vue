@@ -210,11 +210,17 @@
     <!-- 添加POC弹窗(增强: 可同时挂指纹映射=一键上传即扫描) -->
     <el-dialog v-model="dlg" title="添加 POC" width="680px" destroy-on-close>
       <el-form label-width="80px">
+        <el-form-item label="快速模板">
+          <el-button size="small" @click="fillTpl('detect')">nuclei·检测型</el-button>
+          <el-button size="small" @click="fillTpl('exploit')">nuclei·Payload验证型</el-button>
+          <el-button size="small" @click="fillTpl('xray')">xray格式</el-button>
+          <span style="margin-left:6px;color:#888;font-size:12px">点选自动填骨架, 改路径/特征词/模板ID即可</span>
+        </el-form-item>
         <el-form-item label="文件名">
           <el-input v-model="form.name" placeholder="如 cves/2026/CVE-2026-xxxx.yaml(可带子目录)" class="mono" />
         </el-form-item>
         <el-form-item label="YAML内容">
-          <el-input v-model="form.content" type="textarea" :rows="14" placeholder="粘贴 nuclei / xray 格式 POC yaml" class="mono" />
+          <el-input v-model="form.content" type="textarea" :rows="14" placeholder="粘贴 nuclei / xray 格式 POC yaml, 或点上方快速模板" class="mono" />
         </el-form-item>
         <el-form-item label="挂到指纹">
           <el-switch v-model="form.mapOn" />
@@ -466,6 +472,75 @@ async function exportLocal() {
     const r = await api.post('/pocs/export-local')
     ElMessage.success(`已写 ${r.written} 个到 master ${r.dir}`)
   } catch (e) { ElMessage.error(e?.response?.data?.error || '导出失败') } finally { exporting.value = false }
+}
+
+// ---- 快速模板 ----
+const TPL = {
+  detect: `id: company-product-vuln-name          # 模板ID: 映射引用名, 全库唯一, 必填
+info:
+  name: 产品名 漏洞名
+  author: yourname
+  severity: high                         # critical/high/medium/low/info
+  description: 一句话描述漏洞
+  tags: unauth,cve                       # 标签随意
+  reference:
+    - https://example.com/advisory
+http:
+  - method: GET
+    path:
+      - "{{BaseURL}}/the/vulnerable/path"   # 漏洞路径
+    matchers-condition: and
+    matchers:
+      - type: word                        # 响应体包含特征(选响应里独有字符串)
+        part: body
+        words:
+          - "unique_string_in_response"
+      - type: word                        # 可选: 响应头特征
+        part: header
+        words:
+          - "application/json"
+      - type: status
+        status:
+          - 200`,
+  exploit: `id: company-product-rce-poc            # 模板ID: 映射引用名, 全库唯一
+info:
+  name: 产品名 RCE
+  author: yourname
+  severity: critical
+  description: 接口命令执行, 用echo标记验证
+http:
+  - method: POST
+    path:
+      - "{{BaseURL}}/api/exec"
+    headers:
+      Content-Type: application/json
+    body: '{"cmd":"echo abcdpoc123"}'    # 无害验证: echo标记
+    matchers-condition: and
+    matchers:
+      - type: word
+        part: body
+        words:
+          - "abcdpoc123"                 # 回显标记=漏洞实锤
+      - type: status
+        status:
+          - 200`,
+  xray: `name: poc-yaml-company-product-vuln    # 模板ID(name即映射引用名)
+transport: http
+rules:
+  - method: GET
+    path: "/the/vulnerable/path"
+    expression: >
+      response.status == 200 &&
+      response.body.bcontains(b"unique_string")
+detail:
+  author: yourname
+  severity: high
+  description: 一句话描述`
+}
+function fillTpl(kind) {
+  form.content = TPL[kind]
+  if (!form.name) form.name = kind === 'xray' ? 'custom/xray-poc.yaml' : `custom/${kind}-poc.yaml`
+  ElMessage.success('模板已填充, 改路径/特征词/模板ID后保存')
 }
 
 // ---- Tab4 指纹映射 ----
