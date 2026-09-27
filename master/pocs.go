@@ -16,6 +16,7 @@ import (
 	"context"
 	"crypto/md5"
 	"database/sql"
+	_ "embed"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -24,6 +25,7 @@ import (
 	"os"
 	"path"
 	"regexp"
+	"sort"
 	"strings"
 	"time"
 
@@ -32,6 +34,15 @@ import (
 	"github.com/gin-gonic/gin"
 	"gopkg.in/yaml.v3"
 )
+
+// 指纹库与内置映射(从引擎config复制, 供补全与"内置映射"只读展示)
+//
+//go:embed config/finger.yaml
+var embedFingerYaml []byte
+
+//
+//go:embed config/workflow.yaml
+var embedWorkflowYaml []byte
 
 // ---------- POC 元信息解析 ----------
 
@@ -749,6 +760,11 @@ func exportPocsTar() (string, int, error) {
 		tw.WriteHeader(&tar.Header{Name: n, Mode: 0o644, Size: int64(len(b)), ModTime: time.Now()})
 		tw.Write(b)
 	}
+	// 指纹映射随包分发: 解压后deploy命令挪到/opt/config/workflow.yaml(引擎自动与内嵌合并)
+	if wf, err := buildWorkflowYaml(); err == nil && wf != nil {
+		tw.WriteHeader(&tar.Header{Name: "._abcd_workflow_.yaml", Mode: 0o644, Size: int64(len(wf)), ModTime: time.Now()})
+		tw.Write(wf)
+	}
 	return fname, len(all), nil
 }
 
@@ -794,7 +810,8 @@ func handleDeployPocs(c *gin.Context) {
 	if req.Mode == "replace" {
 		clearCmd = "rm -rf /opt/config/pocs && "
 	}
-	cmd := fmt.Sprintf(`%smkdir -p /opt/config/pocs && curl -fsSL --connect-timeout 20 %s -o /tmp/abcd_pocs.tar.gz && tar -xzf /tmp/abcd_pocs.tar.gz -C /opt/config/pocs && rm -f /tmp/abcd_pocs.tar.gz && echo POC-DEPLOY-OK $(ls /opt/config/pocs | wc -l)`,
+	// 映射文件挪到/opt/config/workflow.yaml(全量重写幂等; 无映射条目时tar里没有该文件, mv -f兜底不报错)
+	cmd := fmt.Sprintf(`%smkdir -p /opt/config/pocs && curl -fsSL --connect-timeout 20 %s -o /tmp/abcd_pocs.tar.gz && tar -xzf /tmp/abcd_pocs.tar.gz -C /opt/config/pocs && if [ -f /opt/config/pocs/._abcd_workflow_.yaml ]; then mv -f /opt/config/pocs/._abcd_workflow_.yaml /opt/config/workflow.yaml; fi; rm -f /tmp/abcd_pocs.tar.gz && echo POC-DEPLOY-OK $(find /opt/config/pocs -name '*.yaml' | wc -l)`,
 		clearCmd, dlURL)
 
 	results := []gin.H{}
@@ -844,7 +861,357 @@ func handleExportToLocal(c *gin.Context) {
 	c.JSON(200, gin.H{"written": n, "dir": dir})
 }
 
-// ---------- 自动同步 ----------
+// ---------- 指纹→POC 映射(v76b) ----------
+//
+// 引擎机制(dddd血统): 指纹识别(GlobalResultMap)命中workflow.yaml的键 → 该键pocs列表绑到目标URL
+// → nuclei AutomaticScan按文件名后缀匹配模板加载执行。自定义映射=节点磁盘/opt/config/workflow.yaml
+// (引擎ReadWorkFlowDB自动与内嵌合并, 同名键POC并集)。General-Poc-*前缀=通用POC不看指纹全目标跑。
+//
+// 映射三要素:
+//   finger: 指纹名, 必须与指纹库识别出的产品名完全一致(如 HuaWei-SRG1220 / 致远OA)
+//   types:  root=主站根URL / dir=URL逐级目录 / base=当前URL (逗号分隔多选)
+//   pocs:   模板ID列表(如 CVE-2026-9586), 引擎自动加.yaml后缀匹配文件名
+
+type PocMappingRow struct {
+	ID        int64     `json:"id"`
+	Finger    string    `json:"finger"`
+	Types     string    `json:"types"`
+	Pocs      string    `json:"pocs"`
+	Remark    string    `json:"remark"`
+	Enabled   int       `json:"enabled"`
+	CreatedAt time.Time `json:"created_at"`
+	UpdatedAt time.Time `json:"updated_at"`
+	PocCount  int       `json:"poc_count"`
+}
+
+func splitList(s string) []string {
+	out := []string{}
+	for _, p := range strings.Split(s, ",") {
+		if p = strings.TrimSpace(p); p != "" {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+func joinList(items []string) string {
+	clean := []string{}
+	seen := map[string]bool{}
+	for _, it := range items {
+		it = strings.TrimSpace(it)
+		if it == "" || seen[it] {
+			continue
+		}
+		seen[it] = true
+		clean = append(clean, it)
+	}
+	return strings.Join(clean, ",")
+}
+
+func normMappingTypes(items []string) string {
+	valid := map[string]bool{"root": true, "dir": true, "base": true}
+	out := []string{}
+	for _, t := range items {
+		t = strings.ToLower(strings.TrimSpace(t))
+		if valid[t] {
+			out = append(out, t)
+		}
+	}
+	if len(out) == 0 {
+		return "root"
+	}
+	return joinList(out)
+}
+
+func handleListPocMappings(c *gin.Context) {
+	where := "WHERE 1=1"
+	args := []interface{}{}
+	if v := c.Query("search"); v != "" {
+		where += " AND (finger ILIKE $1 OR pocs ILIKE $1 OR remark ILIKE $1)"
+		args = append(args, "%"+v+"%")
+	}
+	rows, err := db.Query(`SELECT id,finger,types,pocs,COALESCE(remark,''),enabled,created_at,updated_at
+		FROM poc_mappings `+where+` ORDER BY updated_at DESC`, args...)
+	if err != nil {
+		c.JSON(500, gin.H{"error": err.Error()})
+		return
+	}
+	defer rows.Close()
+	out := []PocMappingRow{}
+	for rows.Next() {
+		var m PocMappingRow
+		if err := rows.Scan(&m.ID, &m.Finger, &m.Types, &m.Pocs, &m.Remark, &m.Enabled, &m.CreatedAt, &m.UpdatedAt); err == nil {
+			m.PocCount = len(splitList(m.Pocs))
+			out = append(out, m)
+		}
+	}
+	c.JSON(200, out)
+}
+
+// validateMappingPocs 校验模板ID是否在POC库中存在, 返回缺失列表(不阻塞, 供前端提示)
+func validateMappingPocs(pocs []string) []string {
+	var missing []string
+	for _, p := range pocs {
+		var cnt int
+		db.QueryRow(`SELECT count(*) FROM pocs WHERE template_id=$1 OR name=$2 OR name=$3`,
+			p, p, p+".yaml").Scan(&cnt)
+		if cnt == 0 {
+			missing = append(missing, p)
+		}
+	}
+	return missing
+}
+
+func upsertMapping(finger string, types string, pocs string, remark string) error {
+	if strings.TrimSpace(finger) == "" {
+		return fmt.Errorf("指纹名不能为空")
+	}
+	_, err := db.Exec(`INSERT INTO poc_mappings (finger,types,pocs,remark,enabled)
+		VALUES ($1,$2,$3,$4,1)
+		ON CONFLICT (finger) DO UPDATE SET types=EXCLUDED.types, pocs=EXCLUDED.pocs,
+		remark=EXCLUDED.remark, updated_at=now()`, finger, types, pocs, remark)
+	return err
+}
+
+// mergeMappingPocs 向已有指纹追加POC(一键上传场景); 不存在则创建
+func mergeMappingPocs(finger string, types string, addPocs []string) error {
+	if strings.TrimSpace(finger) == "" || len(addPocs) == 0 {
+		return nil
+	}
+	var existTypes, existPocs string
+	err := db.QueryRow(`SELECT COALESCE(types,'root'),COALESCE(pocs,'') FROM poc_mappings WHERE finger=$1`, finger).
+		Scan(&existTypes, &existPocs)
+	if err == sql.ErrNoRows {
+		return upsertMapping(finger, types, joinList(addPocs), "")
+	}
+	if err != nil {
+		return err
+	}
+	// types 取并集, pocs 追加去重
+	merged := append(splitList(existTypes), splitList(types)...)
+	mergedPocs := append(splitList(existPocs), addPocs...)
+	_, err = db.Exec(`UPDATE poc_mappings SET types=$1, pocs=$2, updated_at=now() WHERE finger=$3`,
+		joinList(merged), joinList(mergedPocs), finger)
+	return err
+}
+
+func handleAddPocMapping(c *gin.Context) {
+	var req struct {
+		Finger string   `json:"finger"`
+		Types  []string `json:"types"`
+		Pocs   []string `json:"pocs"`
+		Remark string   `json:"remark"`
+	}
+	if err := c.BindJSON(&req); err != nil {
+		c.JSON(400, gin.H{"error": err.Error()})
+		return
+	}
+	if len(req.Pocs) == 0 {
+		c.JSON(400, gin.H{"error": "POC列表不能为空"})
+		return
+	}
+	if err := upsertMapping(req.Finger, normMappingTypes(req.Types), joinList(req.Pocs), req.Remark); err != nil {
+		c.JSON(500, gin.H{"error": err.Error()})
+		return
+	}
+	c.JSON(200, gin.H{"ok": true, "missing": validateMappingPocs(req.Pocs)})
+}
+
+func handleUpdatePocMapping(c *gin.Context) {
+	handleAddPocMapping(c) // 同构upsert(finger唯一键)
+}
+
+func handleDeletePocMapping(c *gin.Context) {
+	db.Exec(`DELETE FROM poc_mappings WHERE id=$1`, c.Param("id"))
+	c.JSON(200, gin.H{"ok": true})
+}
+
+// handleBatchPocs 一键上传POC+映射: {pocs:[{name,content}], finger?, types?}
+// 入库全部POC后, 若给了finger则把全部模板ID挂到该指纹(已有映射则追加)
+func handleBatchPocs(c *gin.Context) {
+	var req struct {
+		Pocs []struct {
+			Name    string `json:"name"`
+			Content string `json:"content"`
+		} `json:"pocs"`
+		Finger string   `json:"finger"`
+		Types  []string `json:"types"`
+	}
+	if err := c.BindJSON(&req); err != nil {
+		c.JSON(400, gin.H{"error": err.Error()})
+		return
+	}
+	if len(req.Pocs) == 0 {
+		c.JSON(400, gin.H{"error": "POC列表为空"})
+		return
+	}
+	added, updated, skipped, invalid := 0, 0, 0, 0
+	var templateIDs []string
+	for _, p := range req.Pocs {
+		st, err := upsertPoc(p.Name, p.Content, "custom")
+		if err != nil {
+			invalid++
+			continue
+		}
+		switch st {
+		case "added":
+			added++
+		case "updated":
+			updated++
+		case "skipped":
+			skipped++
+		}
+		if id := parsePocMeta(p.Content).TemplateID; id != "" {
+			templateIDs = append(templateIDs, id)
+		}
+	}
+	resp := gin.H{"added": added, "updated": updated, "skipped": skipped, "invalid": invalid}
+	if strings.TrimSpace(req.Finger) != "" && len(templateIDs) > 0 {
+		if err := mergeMappingPocs(strings.TrimSpace(req.Finger), normMappingTypes(req.Types), templateIDs); err != nil {
+			resp["mapping_error"] = err.Error()
+		} else {
+			resp["mapped"] = gin.H{"finger": strings.TrimSpace(req.Finger), "pocs": len(templateIDs)}
+		}
+	}
+	c.JSON(200, resp)
+}
+
+// handlePocFingers 指纹名补全: 内置指纹库键名 + 资产库历史识别指纹 + 已有映射键
+func handlePocFingers(c *gin.Context) {
+	q := strings.ToLower(c.Query("q"))
+	set := map[string]bool{}
+	add := func(k string) {
+		k = strings.TrimSpace(k)
+		if k == "" || strings.ContainsAny(k, "\x00") {
+			return
+		}
+		if q == "" || strings.Contains(strings.ToLower(k), q) {
+			set[k] = true
+		}
+	}
+	var fingers map[string]interface{}
+	if err := yaml.Unmarshal(embedFingerYaml, &fingers); err == nil {
+		for k := range fingers {
+			add(k)
+		}
+	}
+	// 资产库真实识别过的指纹(finger字段逗号分隔多值)
+	if rows, err := db.Query(`SELECT DISTINCT finger FROM assets WHERE finger <> '' LIMIT 3000`); err == nil {
+		for rows.Next() {
+			var f string
+			if rows.Scan(&f) == nil {
+				for _, p := range strings.Split(f, ",") {
+					add(strings.TrimSpace(p))
+				}
+			}
+		}
+		rows.Close()
+	}
+	if rows, err := db.Query(`SELECT finger FROM poc_mappings`); err == nil {
+		for rows.Next() {
+			var f string
+			if rows.Scan(&f) == nil {
+				add(f)
+			}
+		}
+		rows.Close()
+	}
+	out := make([]string, 0, len(set))
+	for k := range set {
+		out = append(out, k)
+	}
+	sort.Strings(out)
+	if len(out) > 300 { // 补全列表上限, 防前端卡
+		out = out[:300]
+	}
+	c.JSON(200, out)
+}
+
+// handleBuiltInMappings 内置workflow映射只读列表(参考/避免重复造)
+func handleBuiltInMappings(c *gin.Context) {
+	var wf map[string]interface{}
+	if err := yaml.Unmarshal(embedWorkflowYaml, &wf); err != nil {
+		c.JSON(500, gin.H{"error": err.Error()})
+		return
+	}
+	q := strings.ToLower(c.Query("q"))
+	out := []gin.H{}
+	keys := make([]string, 0, len(wf))
+	for k := range wf {
+		if !strings.Contains(k, "\x00") {
+			keys = append(keys, k)
+		}
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		if q != "" && !strings.Contains(strings.ToLower(k), q) {
+			continue
+		}
+		types := "root"
+		pocs := []string{}
+		if m, ok := wf[k].(map[string]interface{}); ok {
+			if t, ok := m["type"].([]interface{}); ok && len(t) > 0 {
+				types = joinList(toStringSlice(t))
+			}
+			if p, ok := m["pocs"].([]interface{}); ok {
+				pocs = toStringSlice(p)
+			}
+		}
+		out = append(out, gin.H{"finger": k, "types": types, "pocs": pocs, "poc_count": len(pocs)})
+		if len(out) >= 500 {
+			break
+		}
+	}
+	c.JSON(200, gin.H{"total": len(wf), "rows": out})
+}
+
+func toStringSlice(items []interface{}) []string {
+	out := []string{}
+	for _, v := range items {
+		if s, ok := v.(string); ok {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+// buildWorkflowYaml 生成节点磁盘workflow.yaml全量内容(enabled映射)
+func buildWorkflowYaml() ([]byte, error) {
+	rows, err := db.Query(`SELECT finger,types,pocs FROM poc_mappings WHERE enabled=1`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	type mp struct {
+		Finger string   `yaml:"-"`
+		Types  []string `yaml:"type"`
+		Pocs   []string `yaml:"pocs"`
+	}
+	ordered := map[string]mp{}
+	keys := []string{}
+	for rows.Next() {
+		var finger, types, pocs string
+		if rows.Scan(&finger, &types, &pocs) == nil && splitList(pocs) != nil {
+			m := mp{Finger: finger, Types: splitList(types), Pocs: splitList(pocs)}
+			if len(m.Types) == 0 {
+				m.Types = []string{"root"}
+			}
+			ordered[finger] = m
+			keys = append(keys, finger)
+		}
+	}
+	if len(keys) == 0 {
+		return nil, nil // 无自定义映射: 不覆盖节点文件
+	}
+	sort.Strings(keys)
+	final := map[string]mp{}
+	for _, k := range keys {
+		final[k] = ordered[k]
+	}
+	return yaml.Marshal(final)
+}
+
+
 
 // StartPocSyncJanitor 低频定时: auto_sync=1且到期的源自动pull(照StartNotifyJanitor姿势)
 func StartPocSyncJanitor(ctx context.Context) {

@@ -77,45 +77,89 @@
         </div>
         <div class="card">
           <el-table :data="sources" size="small" :height="tableH - 60" :fit="true" style="width:100%">
-            <el-table-column prop="id" label="#" width="60" />
-            <el-table-column label="名称" width="140">
+            <el-table-column prop="id" label="#" width="50" />
+            <el-table-column label="名称" min-width="120" show-overflow-tooltip>
               <template #default="{row}"><b>{{ row.name }}</b></template>
             </el-table-column>
-            <el-table-column label="仓库" min-width="260" show-overflow-tooltip>
-              <template #default="{row}"><span class="mono" style="font-size:11px">{{ row.repo_url }}</span></template>
+            <el-table-column label="仓库 / 子目录" min-width="200" show-overflow-tooltip>
+              <template #default="{row}">
+                <div class="mono" style="font-size:11px;line-height:1.5">
+                  <div>{{ row.repo_url }}</div>
+                  <div style="color:#888">{{ row.sub_path ? '↳ ' + row.sub_path : '↳ 全部' }} · {{ row.branch || '默认分支' }}</div>
+                  <div v-if="row.last_error" style="color:#f87171" :title="row.last_error">⚠ {{ row.last_error.slice(0, 60) }}</div>
+                </div>
+              </template>
             </el-table-column>
-            <el-table-column label="子目录" width="130" show-overflow-tooltip>
-              <template #default="{row}"><span class="mono">{{ row.sub_path || '全部' }}</span></template>
-            </el-table-column>
-            <el-table-column label="分支" width="90">
-              <template #default="{row}"><span class="mono">{{ row.branch || '默认' }}</span></template>
-            </el-table-column>
-            <el-table-column label="自动同步" width="100">
+            <el-table-column label="同步" width="80">
               <template #default="{row}">
                 <el-tag v-if="row.auto_sync" size="small" type="success">每{{ row.sync_hours }}h</el-tag>
                 <el-tag v-else size="small" type="info" effect="plain">手动</el-tag>
               </template>
             </el-table-column>
-            <el-table-column label="上次拉取" width="300">
+            <el-table-column label="上次拉取" min-width="170">
               <template #default="{row}">
-                <div v-if="row.last_sync">
+                <div v-if="row.last_sync" style="line-height:1.5">
                   <div style="font-size:12px">{{ fmtTime(row.last_sync) }}</div>
                   <div style="font-size:11px;color:#34d399">+{{ row.last_added }}新 ~{{ row.last_updated }}更新 ={{ row.last_skipped }}跳过</div>
                 </div>
                 <span v-else style="color:#888">未拉取</span>
               </template>
             </el-table-column>
-            <el-table-column label="错误" width="160" show-overflow-tooltip>
+            <el-table-column label="操作" width="235" fixed="right">
               <template #default="{row}">
-                <span v-if="row.last_error" style="color:#f87171;font-size:11px">{{ row.last_error }}</span>
+                <div style="display:inline-flex;gap:6px;align-items:center">
+                  <el-button size="small" type="success" style="margin:0" :loading="pulling === row.id" @click="pull(row, false)">拉取</el-button>
+                  <el-button size="small" type="warning" plain style="margin:0" @click="pull(row, true)">异步</el-button>
+                  <el-button size="small" text type="primary" style="margin:0" @click="editSrc(row)">编辑</el-button>
+                  <el-button size="small" text type="danger" style="margin:0" @click="delSrc(row)">删</el-button>
+                </div>
               </template>
             </el-table-column>
-            <el-table-column label="操作" width="220" fixed="right">
+          </el-table>
+        </div>
+      </el-tab-pane>
+
+      <!-- ============ Tab4: 指纹映射 ============ -->
+      <el-tab-pane label="指纹映射" name="mappings">
+        <div class="toolbar">
+          <el-input v-model="mq" placeholder="搜索 指纹 / POC / 备注" clearable style="width:230px" @keyup.enter="loadMappings" />
+          <el-button type="primary" @click="loadMappings">查询</el-button>
+          <el-button type="success" plain @click="mapDlg = true">添加映射</el-button>
+          <el-button plain @click="builtinDlg = true">内置映射参考</el-button>
+          <span class="count-tip">共 {{ mappings.length }} 条自定义映射 · 分发时自动同步到节点 workflow.yaml</span>
+        </div>
+        <el-alert type="info" :closable="false" style="margin-bottom:10px">
+          <b>映射机制</b>: 指纹识别命中「指纹名」→ 自动只跑该指纹挂的 POC(精准扫描, 不全量打)。
+          <b>指纹名</b>必须与指纹库识别结果一致(输入框自动补全)。
+          <b>类型</b>: root=主站根URL / dir=URL逐级目录 / base=当前URL。
+          指纹名以 <span class="mono">General-Poc-</span> 开头 = 通用POC, 不看指纹全目标跑(如 General-Poc-Log4j2)。
+        </el-alert>
+        <div class="card">
+          <el-table :data="mappings" size="small" :height="tableH - 100" :fit="true" style="width:100%">
+            <el-table-column prop="id" label="#" width="60" />
+            <el-table-column label="指纹名" min-width="200" show-overflow-tooltip>
+              <template #default="{row}"><b class="mono">{{ row.finger }}</b></template>
+            </el-table-column>
+            <el-table-column label="类型" width="120">
               <template #default="{row}">
-                <el-button size="small" type="success" :loading="pulling === row.id" @click="pull(row, false)">拉取</el-button>
-                <el-button size="small" type="warning" plain @click="pull(row, true)">异步</el-button>
-                <el-button size="small" text type="primary" @click="editSrc(row)">编辑</el-button>
-                <el-button size="small" text type="danger" @click="delSrc(row)">删</el-button>
+                <el-tag v-for="t in row.types.split(',')" :key="t" size="small" effect="plain" style="margin-right:4px">{{ t }}</el-tag>
+              </template>
+            </el-table-column>
+            <el-table-column label="POC 列表" min-width="300">
+              <template #default="{row}">
+                <span v-if="row.poc_count <= 5">
+                  <el-tag v-for="p in row.pocs.split(',')" :key="p" size="small" class="mono" style="margin:1px 3px 1px 0">{{ p }}</el-tag>
+                </span>
+                <el-tooltip v-else :content="row.pocs" placement="top">
+                  <span><el-tag size="small" class="mono">{{ row.pocs.split(',')[0] }}</el-tag> +{{ row.poc_count - 1 }} 个…</span>
+                </el-tooltip>
+              </template>
+            </el-table-column>
+            <el-table-column prop="remark" label="备注" width="140" show-overflow-tooltip />
+            <el-table-column label="操作" width="130" fixed="right">
+              <template #default="{row}">
+                <el-button size="small" text type="primary" @click="editMap(row)">编辑</el-button>
+                <el-button size="small" text type="danger" @click="delMap(row)">删</el-button>
               </template>
             </el-table-column>
           </el-table>
@@ -154,22 +198,6 @@
       </el-tab-pane>
     </el-tabs>
 
-    <!-- 添加POC弹窗 -->
-    <el-dialog v-model="dlg" title="添加 POC" width="680px" destroy-on-close>
-      <el-form label-width="80px">
-        <el-form-item label="文件名">
-          <el-input v-model="form.name" placeholder="如 cves/2026/CVE-2026-xxxx.yaml(可带子目录)" class="mono" />
-        </el-form-item>
-        <el-form-item label="YAML内容">
-          <el-input v-model="form.content" type="textarea" :rows="16" placeholder="粘贴 nuclei / xray 格式 POC yaml" class="mono" />
-        </el-form-item>
-      </el-form>
-      <template #footer>
-        <el-button @click="dlg = false">取消</el-button>
-        <el-button type="primary" :loading="saving" @click="save">入库(自动去重)</el-button>
-      </template>
-    </el-dialog>
-
     <!-- 查看/编辑弹窗 -->
     <el-dialog v-model="viewDlg" :title="'POC #' + (viewRow?.id || '') + ' ' + (viewRow?.name || '')" width="760px" destroy-on-close>
       <el-input v-model="viewContent" type="textarea" :rows="22" class="mono" />
@@ -179,8 +207,80 @@
       </template>
     </el-dialog>
 
-    <!-- 添加/编辑源弹窗 -->
-    <el-dialog v-model="srcDlg" :title="srcForm.id ? '编辑源' : '添加 GitHub 源'" width="560px" destroy-on-close>
+    <!-- 添加POC弹窗(增强: 可同时挂指纹映射=一键上传即扫描) -->
+    <el-dialog v-model="dlg" title="添加 POC" width="680px" destroy-on-close>
+      <el-form label-width="80px">
+        <el-form-item label="文件名">
+          <el-input v-model="form.name" placeholder="如 cves/2026/CVE-2026-xxxx.yaml(可带子目录)" class="mono" />
+        </el-form-item>
+        <el-form-item label="YAML内容">
+          <el-input v-model="form.content" type="textarea" :rows="14" placeholder="粘贴 nuclei / xray 格式 POC yaml" class="mono" />
+        </el-form-item>
+        <el-form-item label="挂到指纹">
+          <el-switch v-model="form.mapOn" />
+          <span style="margin-left:8px;color:#888;font-size:12px">上传后自动创建映射, 指纹命中即扫描</span>
+        </el-form-item>
+        <template v-if="form.mapOn">
+          <el-form-item label="指纹名">
+            <el-autocomplete v-model="form.finger" :fetch-suggestions="queryFingers" placeholder="输入自动补全(须与指纹库识别结果一致); General-Poc-开头=通用" style="width:100%" class="mono" />
+          </el-form-item>
+          <el-form-item label="类型">
+            <el-checkbox-group v-model="form.types">
+              <el-checkbox value="root">root(主站)</el-checkbox>
+              <el-checkbox value="dir">dir(逐级目录)</el-checkbox>
+              <el-checkbox value="base">base(当前URL)</el-checkbox>
+            </el-checkbox-group>
+          </el-form-item>
+        </template>
+      </el-form>
+      <template #footer>
+        <el-button @click="dlg = false">取消</el-button>
+        <el-button type="primary" :loading="saving" @click="save">入库(自动去重+映射)</el-button>
+      </template>
+    </el-dialog>
+
+    <!-- 映射添加/编辑弹窗 -->
+    <el-dialog v-model="mapDlg" :title="mapForm.id ? '编辑映射' : '添加指纹映射'" width="640px" destroy-on-close>
+      <el-form label-width="90px">
+        <el-form-item label="指纹名">
+          <el-autocomplete v-model="mapForm.finger" :fetch-suggestions="queryFingers" placeholder="输入自动补全; General-Poc-开头=通用POC" style="width:100%" class="mono" />
+        </el-form-item>
+        <el-form-item label="类型">
+          <el-checkbox-group v-model="mapForm.types">
+            <el-checkbox value="root">root(主站)</el-checkbox>
+            <el-checkbox value="dir">dir(逐级目录)</el-checkbox>
+            <el-checkbox value="base">base(当前URL)</el-checkbox>
+          </el-checkbox-group>
+        </el-form-item>
+        <el-form-item label="POC列表">
+          <el-select v-model="mapForm.pocs" multiple filterable remote allow-create default-first-option
+            :remote-method="searchPocIDs" :loading="pocSearching" placeholder="输入模板ID搜索回车选中(可多选, 也可直接粘贴新ID)" style="width:100%" class="mono">
+            <el-option v-for="p in pocOptions" :key="p" :value="p" :label="p" />
+          </el-select>
+        </el-form-item>
+        <el-form-item label="备注"><el-input v-model="mapForm.remark" placeholder="如: 致远OA全家桶" /></el-form-item>
+      </el-form>
+      <template #footer>
+        <el-button @click="mapDlg = false">取消</el-button>
+        <el-button type="primary" @click="saveMap">保存</el-button>
+      </template>
+    </el-dialog>
+
+    <!-- 内置映射参考弹窗 -->
+    <el-dialog v-model="builtinDlg" title="内置映射参考(只读, 9000+条)" width="720px" destroy-on-close>
+      <el-input v-model="builtinQ" placeholder="搜索内置指纹名" clearable style="margin-bottom:10px" @keyup.enter="loadBuiltin" />
+      <el-button size="small" type="primary" @click="loadBuiltin">搜索</el-button>
+      <el-table :data="builtinRows" size="small" height="420" style="margin-top:10px">
+        <el-table-column prop="finger" label="指纹名" min-width="200" show-overflow-tooltip />
+        <el-table-column prop="types" label="类型" width="90" />
+        <el-table-column prop="poc_count" label="POC数" width="70" />
+        <el-table-column label="POC(前5)" min-width="260" show-overflow-tooltip>
+          <template #default="{row}">{{ (row.pocs || []).slice(0, 5).join(', ') }}</template>
+        </el-table-column>
+      </el-table>
+    </el-dialog>
+
+    <!-- 添加/编辑源弹窗 -->    <el-dialog v-model="srcDlg" :title="srcForm.id ? '编辑源' : '添加 GitHub 源'" width="560px" destroy-on-close>
       <el-form label-width="100px">
         <el-form-item label="名称"><el-input v-model="srcForm.name" placeholder="如 nuclei-templates" /></el-form-item>
         <el-form-item label="仓库地址">
@@ -231,16 +331,28 @@ async function loadStats() {
   } catch {}
 }
 const dlg = ref(false), saving = ref(false), uploading = ref(false), deduping = ref(false)
-const form = reactive({ name: '', content: '' })
+const form = reactive({ name: '', content: '', mapOn: false, finger: '', types: ['root'] })
 
 async function save() {
   if (!form.content.trim()) return ElMessage.warning('内容为空')
   saving.value = true
   try {
-    const r = await api.post('/pocs', form)
-    const m = { added: '新入库', updated: '已有同模板, 已更新为新版本', skipped: '重复内容, 已跳过' }
-    ElMessage.success((m[r.status] || r.status) + ': ' + r.name)
-    dlg.value = false; form.name = ''; form.content = ''; load(); loadStats()
+    if (form.mapOn) {
+      // 一键: POC入库+挂映射
+      if (!form.finger.trim()) return ElMessage.warning('已开启映射, 请填指纹名')
+      const r = await api.post('/pocs/batch', {
+        pocs: [{ name: form.name, content: form.content }],
+        finger: form.finger.trim(), types: form.types
+      })
+      const m = { added: '新入库', updated: '同模板已更新', skipped: '重复内容跳过' }
+      ElMessage.success(`${m.added === undefined ? '' : ''}POC ${r.added}新/${r.updated}更/${r.skipped}跳 · 已挂映射 [${form.finger}] ${r.mapped?.pocs || 0} 个POC`)
+    } else {
+      const r = await api.post('/pocs', { name: form.name, content: form.content })
+      const m = { added: '新入库', updated: '已有同模板, 已更新为新版本', skipped: '重复内容, 已跳过' }
+      ElMessage.success((m[r.status] || r.status) + ': ' + r.name)
+    }
+    dlg.value = false; form.name = ''; form.content = ''; form.mapOn = false; form.finger = ''; form.types = ['root']
+    load(); loadStats(); loadMappings()
   } catch (e) { ElMessage.error(e?.response?.data?.error || '入库失败') } finally { saving.value = false }
 }
 
@@ -356,11 +468,64 @@ async function exportLocal() {
   } catch (e) { ElMessage.error(e?.response?.data?.error || '导出失败') } finally { exporting.value = false }
 }
 
+// ---- Tab4 指纹映射 ----
+const mappings = ref([]), mq = ref('')
+const mapDlg = ref(false), builtinDlg = ref(false), builtinQ = ref(''), builtinRows = ref([])
+const mapForm = reactive({ id: 0, finger: '', types: ['root'], pocs: [], remark: '' })
+const pocOptions = ref([]), pocSearching = ref(false)
+
+async function loadMappings() {
+  try { mappings.value = (await api.get('/poc_mappings', { params: { search: mq.value } })) || [] } catch { mappings.value = [] }
+}
+function editMap(row) {
+  Object.assign(mapForm, { id: row.id, finger: row.finger, types: row.types.split(','), pocs: row.pocs.split(','), remark: row.remark })
+  pocOptions.value = mapForm.pocs
+  mapDlg.value = true
+}
+async function saveMap() {
+  if (!mapForm.finger.trim()) return ElMessage.warning('指纹名不能为空')
+  if (!mapForm.pocs.length) return ElMessage.warning('POC列表不能为空')
+  try {
+    const r = await api.post('/poc_mappings', { finger: mapForm.finger.trim(), types: mapForm.types, pocs: mapForm.pocs, remark: mapForm.remark })
+    if (r.missing && r.missing.length) ElMessage.warning(`已保存, 但 ${r.missing.length} 个POC不在库中: ${r.missing.slice(0, 5).join(', ')}(分发前请先添加)`)
+    else ElMessage.success('映射已保存, 下次分发自动同步到节点')
+    mapDlg.value = false
+    Object.assign(mapForm, { id: 0, finger: '', types: ['root'], pocs: [], remark: '' })
+    loadMappings()
+  } catch (e) { ElMessage.error(e?.response?.data?.error || '保存失败') }
+}
+async function delMap(row) {
+  await ElMessageBox.confirm(`删除映射 [${row.finger}]?`, '提示', { type: 'warning' })
+  await api.delete(`/poc_mappings/${row.id}`); loadMappings()
+}
+// 指纹名自动补全(内置指纹库+资产库历史指纹)
+async function queryFingers(qs, cb) {
+  try {
+    const items = (await api.get('/poc_fingers', { params: { q: qs || '' } })) || []
+    cb(items.map(k => ({ value: k })))
+  } catch { cb([]) }
+}
+// POC模板ID远程搜索
+async function searchPocIDs(q) {
+  if (!q) return
+  pocSearching.value = true
+  try {
+    const r = await api.get('/pocs', { params: { page: 1, page_size: 30, search: q } })
+    pocOptions.value = [...new Set([...(r.rows || []).map(x => x.template_id).filter(Boolean), ...pocOptions.value])]
+  } catch {} finally { pocSearching.value = false }
+}
+async function loadBuiltin() {
+  try {
+    const r = await api.get('/poc_mappings/builtin', { params: { q: builtinQ.value } })
+    builtinRows.value = r.rows || []
+  } catch { builtinRows.value = [] }
+}
+
 // ---- 样式工具 ----
 function sevStyle(s) {
   const c = { critical: '#ef4444', high: '#f97316', medium: '#eab308', low: '#38bdf8', info: '#9ca3af' }[s] || '#9ca3af'
   return { color: c, borderColor: c, border: '1px solid', borderRadius: '4px', padding: '1px 6px', fontSize: '11px' }
 }
 
-onMounted(() => { load(); loadStats(); loadSources() })
+onMounted(() => { load(); loadStats(); loadSources(); loadMappings() })
 </script>

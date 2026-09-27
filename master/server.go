@@ -122,6 +122,7 @@ func Run() {
 		api.GET("/pocs", handleListPocs)
 		api.GET("/pocs/stats", handlePocStats)
 		api.POST("/pocs", handleAddPoc)
+		api.POST("/pocs/batch", handleBatchPocs)
 		api.POST("/pocs/upload", handleUploadPocs)
 		api.POST("/pocs/dedupe", handleDedupePocs)
 		api.POST("/pocs/deploy", handleDeployPocs)
@@ -133,6 +134,13 @@ func Run() {
 		api.PUT("/poc_sources/:id", handleUpdatePocSource)
 		api.DELETE("/poc_sources/:id", handleDeletePocSource)
 		api.POST("/poc_sources/:id/pull", handlePullPocSource)
+		// 指纹→POC映射(v76b)
+		api.GET("/poc_mappings", handleListPocMappings)
+		api.POST("/poc_mappings", handleAddPocMapping)
+		api.PUT("/poc_mappings/:id", handleUpdatePocMapping)
+		api.DELETE("/poc_mappings/:id", handleDeletePocMapping)
+		api.GET("/poc_fingers", handlePocFingers)
+		api.GET("/poc_mappings/builtin", handleBuiltInMappings)
 	}
 
 	// 前端静态托管(embed dist, 不存在时给提示)
