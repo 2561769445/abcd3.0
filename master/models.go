@@ -145,6 +145,17 @@ func migrate() error {
 			last_error TEXT DEFAULT '',
 			created_at TIMESTAMPTZ DEFAULT now()
 		)`,
+		// 指纹→POC映射(v76b): 分发时生成节点磁盘config/workflow.yaml(引擎与内嵌自动合并)
+		`CREATE TABLE IF NOT EXISTS poc_mappings (
+			id BIGSERIAL PRIMARY KEY,
+			finger TEXT NOT NULL UNIQUE,   -- 指纹名(与指纹库识别结果一致) 或 General-Poc-xxx(通用)
+			types TEXT DEFAULT 'root',     -- 逗号分隔 root,dir,base
+			pocs TEXT DEFAULT '',          -- 逗号分隔 模板ID(如 CVE-2026-9586)
+			remark TEXT DEFAULT '',
+			enabled INT DEFAULT 1,
+			created_at TIMESTAMPTZ DEFAULT now(),
+			updated_at TIMESTAMPTZ DEFAULT now()
+		)`,
 		// 索引统一在全部建表之后
 		`CREATE INDEX IF NOT EXISTS idx_assets_ip ON assets(ip)`,
 		`CREATE INDEX IF NOT EXISTS idx_assets_finger ON assets(finger)`,
