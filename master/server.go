@@ -59,7 +59,8 @@ func Run() {
 
 	startConsumer(ctx, rdb)
 	go startScheduler(ctx, rdb)
-	StartNotifyJanitor(ctx) // 周期清理webhook防抖map, 防随漏洞数无限增长
+	StartNotifyJanitor(ctx)     // 周期清理webhook防抖map, 防随漏洞数无限增长
+	StartPocSyncJanitor(ctx)    // POC源auto_sync定时拉取(v76)
 
 	r := gin.New()
 	r.MaxMultipartMemory = 64 << 20 // 文件上传50MB(中间缓冲64MB)
@@ -116,6 +117,22 @@ func Run() {
 		api.POST("/exports", handleCreateExport)
 		api.GET("/exports", handleListExports)
 		api.GET("/exports/:id/download", handleDownloadExport)
+
+		// POC漏洞库(v76): 管理/去重/GitHub源/分发, 节点零改动
+		api.GET("/pocs", handleListPocs)
+		api.GET("/pocs/stats", handlePocStats)
+		api.POST("/pocs", handleAddPoc)
+		api.POST("/pocs/upload", handleUploadPocs)
+		api.POST("/pocs/dedupe", handleDedupePocs)
+		api.POST("/pocs/deploy", handleDeployPocs)
+		api.POST("/pocs/export-local", handleExportToLocal)
+		api.PUT("/pocs/:id", handleUpdatePoc)
+		api.DELETE("/pocs/:id", handleDeletePoc)
+		api.GET("/poc_sources", handleListPocSources)
+		api.POST("/poc_sources", handleAddPocSource)
+		api.PUT("/poc_sources/:id", handleUpdatePocSource)
+		api.DELETE("/poc_sources/:id", handleDeletePocSource)
+		api.POST("/poc_sources/:id/pull", handlePullPocSource)
 	}
 
 	// 前端静态托管(embed dist, 不存在时给提示)
@@ -139,7 +156,7 @@ func Run() {
 // 文件上传路由走multipart由自身的大小校验管, 不在此限。
 func bodyLimit(c *gin.Context) {
 	p := c.Request.URL.Path
-	if p == "/api/targets/upload" || strings.HasSuffix(p, "/file") {
+	if p == "/api/targets/upload" || p == "/api/pocs/upload" || strings.HasSuffix(p, "/file") {
 		c.Next()
 		return
 	}
@@ -420,7 +437,7 @@ func handleNodeBinary(c *gin.Context) {
 		return
 	}
 	f := c.Param("file")
-	if !strings.HasPrefix(f, "abcd_linux_") && !strings.HasPrefix(f, "abcd_windows_") {
+	if !strings.HasPrefix(f, "abcd_linux_") && !strings.HasPrefix(f, "abcd_windows_") && !strings.HasPrefix(f, "pocs_") {
 		c.String(400, "file not allowed")
 		return
 	}
