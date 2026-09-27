@@ -114,6 +114,37 @@ func migrate() error {
 			created_by TEXT DEFAULT 'admin',
 			created_at TIMESTAMPTZ DEFAULT now()
 		)`,
+		// POC漏洞库(v76): master统一管理, 分发到节点config/pocs
+		`CREATE TABLE IF NOT EXISTS pocs (
+			id BIGSERIAL PRIMARY KEY,
+			name TEXT NOT NULL,             -- 相对路径文件名(可含子目录 cves/2025/xxx.yaml)
+			poc_type TEXT DEFAULT 'nuclei', -- nuclei/xray/other
+			template_id TEXT DEFAULT '',    -- nuclei=id字段 / xray=name字段, 去重键
+			content_md5 TEXT DEFAULT '',    -- 内容hash, 去重键
+			severity TEXT DEFAULT 'info',
+			tags TEXT DEFAULT '',
+			source TEXT DEFAULT 'custom',   -- 来源: custom / poc_sources.name
+			enabled INT DEFAULT 1,          -- 0=禁用(不导出不分发)
+			content TEXT DEFAULT '',
+			created_at TIMESTAMPTZ DEFAULT now(),
+			updated_at TIMESTAMPTZ DEFAULT now()
+		)`,
+		`CREATE TABLE IF NOT EXISTS poc_sources (
+			id BIGSERIAL PRIMARY KEY,
+			name TEXT NOT NULL UNIQUE,
+			repo_url TEXT NOT NULL,         -- https://github.com/owner/repo 或 owner/repo
+			sub_path TEXT DEFAULT '',       -- 只同步该子目录(空=整仓库), 如 http/cves
+			branch TEXT DEFAULT '',         -- 空=默认分支
+			enabled INT DEFAULT 1,
+			auto_sync INT DEFAULT 0,        -- 定时自动拉取
+			sync_hours INT DEFAULT 24,      -- 自动拉取间隔(小时)
+			last_sync TIMESTAMPTZ,
+			last_added INT DEFAULT 0,
+			last_updated INT DEFAULT 0,
+			last_skipped INT DEFAULT 0,
+			last_error TEXT DEFAULT '',
+			created_at TIMESTAMPTZ DEFAULT now()
+		)`,
 		// 索引统一在全部建表之后
 		`CREATE INDEX IF NOT EXISTS idx_assets_ip ON assets(ip)`,
 		`CREATE INDEX IF NOT EXISTS idx_assets_finger ON assets(finger)`,
@@ -122,6 +153,9 @@ func migrate() error {
 		`CREATE INDEX IF NOT EXISTS idx_vulns_task ON vulns(task_id)`,
 		`CREATE INDEX IF NOT EXISTS idx_vulns_sev ON vulns(severity)`,
 		`CREATE INDEX IF NOT EXISTS idx_credentials_task ON credentials(task_id)`,
+		`CREATE INDEX IF NOT EXISTS idx_pocs_tid ON pocs(template_id)`,
+		`CREATE INDEX IF NOT EXISTS idx_pocs_md5 ON pocs(content_md5)`,
+		`CREATE INDEX IF NOT EXISTS idx_pocs_type ON pocs(poc_type)`,
 	}
 	for _, s := range stmts {
 		if _, err := db.Exec(s); err != nil {

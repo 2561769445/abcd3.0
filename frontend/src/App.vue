@@ -25,6 +25,7 @@
         <el-menu-item index="nodes"><el-icon><Cpu /></el-icon>节点集群</el-menu-item>
         <el-menu-item index="assets"><el-icon><FolderOpened /></el-icon>资产台账</el-menu-item>
         <el-menu-item index="vulns"><el-icon><WarningFilled /></el-icon>漏洞管理</el-menu-item>
+        <el-menu-item index="poclib"><el-icon><Collection /></el-icon>漏洞库管理</el-menu-item>
         <el-menu-item index="creds"><el-icon><Key /></el-icon>凭据台账</el-menu-item>
         <el-menu-item index="exports"><el-icon><Download /></el-icon>数据导出</el-menu-item>
         <el-menu-item index="logs"><el-icon><Monitor /></el-icon>实时日志</el-menu-item>
@@ -49,12 +50,13 @@ import Tasks from './views/Tasks.vue'
 import Nodes from './views/Nodes.vue'
 import Assets from './views/Assets.vue'
 import Vulns from './views/Vulns.vue'
+import PocLib from './views/PocLib.vue'
 import Creds from './views/Creds.vue'
 import Settings from './views/Settings.vue'
 import Exports from './views/Exports.vue'
 import Activity from './views/Activity.vue'
 
-const views = { dash: Dashboard, tasks: Tasks, nodes: Nodes, assets: Assets, vulns: Vulns, creds: Creds, exports: Exports, logs: Activity, settings: Settings }
+const views = { dash: Dashboard, tasks: Tasks, nodes: Nodes, assets: Assets, vulns: Vulns, poclib: PocLib, creds: Creds, exports: Exports, logs: Activity, settings: Settings }
 const token = ref(localStorage.getItem('token') || '')
 const tab = ref('dash')
 const user = ref('admin'), pass = ref(''), loading = ref(false)

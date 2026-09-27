@@ -1,0 +1,366 @@
+<template>
+  <div class="page">
+    <h2 class="page-title">漏洞库管理</h2>
+    <el-tabs v-model="tab">
+      <!-- ============ Tab1: POC 库 ============ -->
+      <el-tab-pane label="POC 库" name="list">
+        <div class="toolbar">
+          <el-input v-model="q.search" placeholder="搜索 名称 / 模板ID / tags" clearable style="width:230px" @keyup.enter="load" />
+          <el-select v-model="q.poc_type" placeholder="类型" clearable style="width:110px" @change="load">
+            <el-option value="nuclei" label="nuclei" /><el-option value="xray" label="xray" /><el-option value="other" label="other" />
+          </el-select>
+          <el-select v-model="q.severity" placeholder="等级" clearable style="width:110px" @change="load">
+            <el-option v-for="s in ['critical','high','medium','low','info']" :key="s" :value="s" :label="s" />
+          </el-select>
+          <el-select v-model="q.source" placeholder="来源" clearable filterable style="width:150px" @change="load">
+            <el-option v-for="s in sourceOptions" :key="s" :value="s" :label="s" />
+          </el-select>
+          <el-button type="primary" @click="load">查询</el-button>
+          <el-button type="success" plain @click="dlg = true">添加 POC</el-button>
+          <el-upload :show-file-list="false" :auto-upload="true" :http-request="uploadPocs" accept=".yaml,.yml" style="display:inline-block">
+            <el-button size="default" type="success" plain :loading="uploading">批量上传</el-button>
+          </el-upload>
+          <el-button type="warning" plain :loading="deduping" @click="dedupe">一键去重</el-button>
+          <span class="count-tip">共 {{ total }} 条 · 启用 {{ stats.enabled || 0 }}
+            <template v-if="stats.by_severity">
+              · 严重{{ stats.by_severity.critical || 0 }} / 高{{ stats.by_severity.high || 0 }} / 中{{ stats.by_severity.medium || 0 }}
+            </template>
+          </span>
+        </div>
+        <div class="card">
+          <el-table :data="rows" size="small" :height="tableH" :fit="true" style="width:100%">
+            <el-table-column prop="id" label="#" width="70" />
+            <el-table-column label="文件名" min-width="240" show-overflow-tooltip>
+              <template #default="{row}"><span class="mono" :style="row.enabled ? '' : 'opacity:.4'">{{ row.name }}</span></template>
+            </el-table-column>
+            <el-table-column label="类型" width="90">
+              <template #default="{row}"><el-tag size="small" effect="plain" class="mono">{{ row.poc_type }}</el-tag></template>
+            </el-table-column>
+            <el-table-column label="模板ID" width="220" show-overflow-tooltip>
+              <template #default="{row}"><span class="mono" style="font-size:11px">{{ row.template_id || '-' }}</span></template>
+            </el-table-column>
+            <el-table-column label="等级" width="90">
+              <template #default="{row}">
+                <span class="sev-tag" :style="sevStyle(row.severity)">{{ row.severity }}</span>
+              </template>
+            </el-table-column>
+            <el-table-column label="来源" width="120" show-overflow-tooltip>
+              <template #default="{row}"><el-tag size="small" type="info" effect="plain">{{ row.source }}</el-tag></template>
+            </el-table-column>
+            <el-table-column label="启用" width="70">
+              <template #default="{row}">
+                <el-switch :model-value="row.enabled === 1" @change="v => toggle(row, v)" />
+              </template>
+            </el-table-column>
+            <el-table-column label="大小" width="80">
+              <template #default="{row}">{{ (row.size / 1024).toFixed(1) }}K</template>
+            </el-table-column>
+            <el-table-column label="更新时间" width="145"><template #default="{row}">{{ fmtTime(row.updated_at) }}</template></el-table-column>
+            <el-table-column label="操作" width="150" fixed="right">
+              <template #default="{row}">
+                <el-button size="small" text type="primary" @click="view(row)">查看</el-button>
+                <el-button size="small" text type="danger" @click="del(row)">删除</el-button>
+              </template>
+            </el-table-column>
+          </el-table>
+          <div style="display:flex;justify-content:flex-end;padding:10px 4px">
+            <el-pagination v-model:current-page="page" :page-size="ps" :total="total" layout="total, prev, pager, next, jumper" @current-change="load" />
+          </div>
+        </div>
+      </el-tab-pane>
+
+      <!-- ============ Tab2: GitHub 源 ============ -->
+      <el-tab-pane label="GitHub 更新源" name="sources">
+        <div class="toolbar">
+          <el-button type="primary" @click="srcDlg = true">添加源</el-button>
+          <span class="count-tip">拉取时自动三层去重: 同内容跳过 / 同模板ID更新版本 / 全新入库</span>
+        </div>
+        <div class="card">
+          <el-table :data="sources" size="small" :height="tableH - 60" :fit="true" style="width:100%">
+            <el-table-column prop="id" label="#" width="60" />
+            <el-table-column label="名称" width="140">
+              <template #default="{row}"><b>{{ row.name }}</b></template>
+            </el-table-column>
+            <el-table-column label="仓库" min-width="260" show-overflow-tooltip>
+              <template #default="{row}"><span class="mono" style="font-size:11px">{{ row.repo_url }}</span></template>
+            </el-table-column>
+            <el-table-column label="子目录" width="130" show-overflow-tooltip>
+              <template #default="{row}"><span class="mono">{{ row.sub_path || '全部' }}</span></template>
+            </el-table-column>
+            <el-table-column label="分支" width="90">
+              <template #default="{row}"><span class="mono">{{ row.branch || '默认' }}</span></template>
+            </el-table-column>
+            <el-table-column label="自动同步" width="100">
+              <template #default="{row}">
+                <el-tag v-if="row.auto_sync" size="small" type="success">每{{ row.sync_hours }}h</el-tag>
+                <el-tag v-else size="small" type="info" effect="plain">手动</el-tag>
+              </template>
+            </el-table-column>
+            <el-table-column label="上次拉取" width="300">
+              <template #default="{row}">
+                <div v-if="row.last_sync">
+                  <div style="font-size:12px">{{ fmtTime(row.last_sync) }}</div>
+                  <div style="font-size:11px;color:#34d399">+{{ row.last_added }}新 ~{{ row.last_updated }}更新 ={{ row.last_skipped }}跳过</div>
+                </div>
+                <span v-else style="color:#888">未拉取</span>
+              </template>
+            </el-table-column>
+            <el-table-column label="错误" width="160" show-overflow-tooltip>
+              <template #default="{row}">
+                <span v-if="row.last_error" style="color:#f87171;font-size:11px">{{ row.last_error }}</span>
+              </template>
+            </el-table-column>
+            <el-table-column label="操作" width="220" fixed="right">
+              <template #default="{row}">
+                <el-button size="small" type="success" :loading="pulling === row.id" @click="pull(row, false)">拉取</el-button>
+                <el-button size="small" type="warning" plain @click="pull(row, true)">异步</el-button>
+                <el-button size="small" text type="primary" @click="editSrc(row)">编辑</el-button>
+                <el-button size="small" text type="danger" @click="delSrc(row)">删</el-button>
+              </template>
+            </el-table-column>
+          </el-table>
+        </div>
+      </el-tab-pane>
+
+      <!-- ============ Tab3: 分发 ============ -->
+      <el-tab-pane label="分发到节点" name="deploy">
+        <div class="toolbar">
+          <el-radio-group v-model="deployMode">
+            <el-radio-button value="merge">合并(追加到节点现有POC)</el-radio-button>
+            <el-radio-button value="replace">替换(节点库=master库)</el-radio-button>
+          </el-radio-group>
+          <el-button type="primary" :loading="deploying" @click="deploy">分发到全部在线节点</el-button>
+          <el-button plain :loading="exporting" @click="exportLocal">导出到 master 本地</el-button>
+        </div>
+        <div class="card" style="padding:14px">
+          <p style="font-size:13px;color:#aaa;line-height:1.8">
+            分发流程: 打包全部 <b>启用</b> 的 POC → master /dl/ → 在线节点自动 curl 下载并解压到 <span class="mono">/opt/config/pocs</span>(节点 WorkingDirectory=/opt, 扫描时 -t config/pocs 立即生效, <b>节点无需升级重启</b>)。<br>
+            分发后新任务即用新 POC;在途任务的 POC 集在任务启动时已锁定。<br>
+            若节点 curl 不到 master, 到「系统设置」确认 master_url 与节点可达地址一致(默认用浏览器访问地址)。
+          </p>
+          <el-table v-if="deployResults.length" :data="deployResults" size="small">
+            <el-table-column prop="node" label="节点" width="220"><template #default="{row}"><span class="mono">{{ row.node }}</span></template></el-table-column>
+            <el-table-column label="状态" width="100">
+              <template #default="{row}">
+                <el-tag v-if="row.ok" size="small" type="success">成功</el-tag>
+                <el-tag v-else size="small" type="danger">失败</el-tag>
+              </template>
+            </el-table-column>
+            <el-table-column prop="output" label="输出" min-width="400" show-overflow-tooltip>
+              <template #default="{row}"><span class="mono" style="font-size:11px">{{ row.output }}</span></template>
+            </el-table-column>
+          </el-table>
+        </div>
+      </el-tab-pane>
+    </el-tabs>
+
+    <!-- 添加POC弹窗 -->
+    <el-dialog v-model="dlg" title="添加 POC" width="680px" destroy-on-close>
+      <el-form label-width="80px">
+        <el-form-item label="文件名">
+          <el-input v-model="form.name" placeholder="如 cves/2026/CVE-2026-xxxx.yaml(可带子目录)" class="mono" />
+        </el-form-item>
+        <el-form-item label="YAML内容">
+          <el-input v-model="form.content" type="textarea" :rows="16" placeholder="粘贴 nuclei / xray 格式 POC yaml" class="mono" />
+        </el-form-item>
+      </el-form>
+      <template #footer>
+        <el-button @click="dlg = false">取消</el-button>
+        <el-button type="primary" :loading="saving" @click="save">入库(自动去重)</el-button>
+      </template>
+    </el-dialog>
+
+    <!-- 查看/编辑弹窗 -->
+    <el-dialog v-model="viewDlg" :title="'POC #' + (viewRow?.id || '') + ' ' + (viewRow?.name || '')" width="760px" destroy-on-close>
+      <el-input v-model="viewContent" type="textarea" :rows="22" class="mono" />
+      <template #footer>
+        <el-button @click="viewDlg = false">关闭</el-button>
+        <el-button type="primary" :loading="saving" @click="saveView">保存修改</el-button>
+      </template>
+    </el-dialog>
+
+    <!-- 添加/编辑源弹窗 -->
+    <el-dialog v-model="srcDlg" :title="srcForm.id ? '编辑源' : '添加 GitHub 源'" width="560px" destroy-on-close>
+      <el-form label-width="100px">
+        <el-form-item label="名称"><el-input v-model="srcForm.name" placeholder="如 nuclei-templates" /></el-form-item>
+        <el-form-item label="仓库地址">
+          <el-input v-model="srcForm.repo_url" placeholder="https://github.com/projectdiscovery/nuclei-templates" class="mono" />
+        </el-form-item>
+        <el-form-item label="子目录">
+          <el-input v-model="srcForm.sub_path" placeholder="只同步该子目录, 留空=整仓库(如 http/cves)" class="mono" />
+        </el-form-item>
+        <el-form-item label="分支"><el-input v-model="srcForm.branch" placeholder="留空=默认分支" class="mono" /></el-form-item>
+        <el-form-item label="自动同步">
+          <el-switch v-model="srcForm.auto_sync" />
+          <span v-if="srcForm.auto_sync" style="margin-left:10px">每 <el-input-number v-model="srcForm.sync_hours" :min="1" :max="720" size="small" style="width:90px" /> 小时</span>
+        </el-form-item>
+        <el-form-item label="启用"><el-switch v-model="srcForm.enabled" /></el-form-item>
+      </el-form>
+      <template #footer>
+        <el-button @click="srcDlg = false">取消</el-button>
+        <el-button type="primary" @click="saveSrc">保存</el-button>
+      </template>
+    </el-dialog>
+  </div>
+</template>
+
+<script setup>
+import { ref, reactive, onMounted } from 'vue'
+import { api, fmtTime } from '../api'
+import { ElMessage, ElMessageBox } from 'element-plus'
+
+const tab = ref('list')
+const tableH = ref(window.innerHeight - 300)
+
+// ---- Tab1 POC列表 ----
+const rows = ref([]), total = ref(0), page = ref(1), ps = ref(50)
+const q = reactive({ search: '', poc_type: '', severity: '', source: '' })
+const stats = ref({})
+const sourceOptions = ref([])
+
+async function load() {
+  try {
+    const r = await api.get('/pocs', { params: { page: page.value, page_size: ps.value, ...q } })
+    rows.value = r.rows || []; total.value = r.total || 0
+  } catch { rows.value = [] }
+}
+async function loadStats() {
+  try {
+    stats.value = await api.get('/pocs/stats')
+    sourceOptions.value = Object.keys(stats.value.by_source || {})
+  } catch {}
+}
+const dlg = ref(false), saving = ref(false), uploading = ref(false), deduping = ref(false)
+const form = reactive({ name: '', content: '' })
+
+async function save() {
+  if (!form.content.trim()) return ElMessage.warning('内容为空')
+  saving.value = true
+  try {
+    const r = await api.post('/pocs', form)
+    const m = { added: '新入库', updated: '已有同模板, 已更新为新版本', skipped: '重复内容, 已跳过' }
+    ElMessage.success((m[r.status] || r.status) + ': ' + r.name)
+    dlg.value = false; form.name = ''; form.content = ''; load(); loadStats()
+  } catch (e) { ElMessage.error(e?.response?.data?.error || '入库失败') } finally { saving.value = false }
+}
+
+async function uploadPocs(opt) {
+  uploading.value = true
+  try {
+    const fd = new FormData(); fd.append('file', opt.file)
+    const r = await api.post('/pocs/upload', fd, { headers: { 'Content-Type': 'multipart/form-data' }, timeout: 120000 })
+    ElMessage.success(`新增${r.added} 更新${r.updated} 跳过${r.skipped} 无效${r.invalid}`)
+    load(); loadStats()
+  } catch (e) { ElMessage.error(e?.response?.data?.error || '上传失败') } finally { uploading.value = false }
+}
+
+async function dedupe() {
+  deduping.value = true
+  try {
+    const r = await api.post('/pocs/dedupe')
+    ElMessage.success(r.removed ? `已清理 ${r.removed} 条重复, 剩余 ${r.remaining}` : `无重复, 当前 ${r.remaining} 条`)
+    load(); loadStats()
+  } catch (e) { ElMessage.error(e?.response?.data?.error || '去重失败') } finally { deduping.value = false }
+}
+
+async function toggle(row, v) {
+  await api.put(`/pocs/${row.id}`, { enabled: v ? 1 : 0 })
+  row.enabled = v ? 1 : 0; loadStats()
+}
+async function del(row) {
+  await ElMessageBox.confirm(`删除 POC ${row.name}?`, '提示', { type: 'warning' })
+  await api.delete(`/pocs/${row.id}`); ElMessage.success('已删除'); load(); loadStats()
+}
+
+// 查看/编辑
+const viewDlg = ref(false), viewRow = ref(null), viewContent = ref('')
+async function view(row) {
+  try {
+    const r = await api.get('/pocs', { params: { page: 1, page_size: 1, search: row.template_id || row.name, content: 1 } })
+    // 精确取: 重新按id拿, 简单起见search命中第一条; 兜底直接用行内无内容模式
+    const hit = (r.rows || []).find(x => x.id === row.id)
+    viewRow.value = row; viewContent.value = hit?.content ?? ''
+    viewDlg.value = true
+  } catch { ElMessage.error('读取失败') }
+}
+async function saveView() {
+  saving.value = true
+  try {
+    await api.put(`/pocs/${viewRow.value.id}`, { content: viewContent.value })
+    ElMessage.success('已保存'); viewDlg.value = false; load()
+  } catch (e) { ElMessage.error(e?.response?.data?.error || '保存失败') } finally { saving.value = false }
+}
+
+// ---- Tab2 GitHub源 ----
+const sources = ref([]), pulling = ref(0)
+const srcDlg = ref(false)
+const srcForm = reactive({ id: 0, name: '', repo_url: '', sub_path: '', branch: '', auto_sync: false, sync_hours: 24, enabled: true })
+
+async function loadSources() {
+  try { sources.value = (await api.get('/poc_sources')) || [] } catch { sources.value = [] }
+}
+function editSrc(row) {
+  Object.assign(srcForm, { id: row.id, name: row.name, repo_url: row.repo_url, sub_path: row.sub_path, branch: row.branch, auto_sync: !!row.auto_sync, sync_hours: row.sync_hours || 24, enabled: !!row.enabled })
+  srcDlg.value = true
+}
+async function saveSrc() {
+  const payload = { ...srcForm, auto_sync: srcForm.auto_sync ? 1 : 0, enabled: srcForm.enabled ? 1 : 0 }
+  try {
+    if (srcForm.id) await api.put(`/poc_sources/${srcForm.id}`, payload)
+    else await api.post('/poc_sources', payload)
+    ElMessage.success('已保存'); srcDlg.value = false
+    Object.assign(srcForm, { id: 0, name: '', repo_url: '', sub_path: '', branch: '', auto_sync: false, sync_hours: 24, enabled: true })
+    loadSources()
+  } catch (e) { ElMessage.error(e?.response?.data?.error || '保存失败') }
+}
+async function delSrc(row) {
+  await ElMessageBox.confirm(`删除源 ${row.name}? (已入库的POC不受影响)`, '提示', { type: 'warning' })
+  await api.delete(`/poc_sources/${row.id}`); loadSources()
+}
+async function pull(row, asyncMode) {
+  if (!asyncMode) pulling.value = row.id
+  try {
+    if (asyncMode) {
+      await api.post(`/poc_sources/${row.id}/pull?wait=0`)
+      ElMessage.success('已提交异步拉取, 稍后刷新查看结果')
+    } else {
+      const r = await api.post(`/poc_sources/${row.id}/pull`, {}, { timeout: 600000 })
+      ElMessage.success(`拉取完成: 新增${r.added} 更新${r.updated} 跳过${r.skipped}`)
+    }
+    loadSources(); loadStats()
+  } catch (e) {
+    ElMessage.error({ message: (e?.response?.data?.error || '拉取失败').slice(0, 200), duration: 8000 })
+  } finally { pulling.value = 0 }
+}
+
+// ---- Tab3 分发 ----
+const deployMode = ref('merge'), deploying = ref(false), exporting = ref(false), deployResults = ref([])
+
+async function deploy() {
+  await ElMessageBox.confirm(
+    deployMode.value === 'replace' ? '替换模式会先清空节点现有 config/pocs 再解压, 节点POC库将完全等于master库, 确认?' : '将全部启用的POC分发到所有在线节点?',
+    '分发确认', { type: 'warning' })
+  deploying.value = true; deployResults.value = []
+  try {
+    const r = await api.post('/pocs/deploy', { mode: deployMode.value }, { timeout: 600000 })
+    deployResults.value = r.results || []
+    const okN = deployResults.value.filter(x => x.ok).length
+    ElMessage.success(`已打包 ${r.pocs} 个POC, ${okN}/${r.nodes} 节点成功`)
+  } catch (e) { ElMessage.error(e?.response?.data?.error || '分发失败') } finally { deploying.value = false }
+}
+async function exportLocal() {
+  exporting.value = true
+  try {
+    const r = await api.post('/pocs/export-local')
+    ElMessage.success(`已写 ${r.written} 个到 master ${r.dir}`)
+  } catch (e) { ElMessage.error(e?.response?.data?.error || '导出失败') } finally { exporting.value = false }
+}
+
+// ---- 样式工具 ----
+function sevStyle(s) {
+  const c = { critical: '#ef4444', high: '#f97316', medium: '#eab308', low: '#38bdf8', info: '#9ca3af' }[s] || '#9ca3af'
+  return { color: c, borderColor: c, border: '1px solid', borderRadius: '4px', padding: '1px 6px', fontSize: '11px' }
+}
+
+onMounted(() => { load(); loadStats(); loadSources() })
+</script>
