@@ -15,15 +15,20 @@
           <el-select v-model="q.source" placeholder="来源" clearable filterable style="width:150px" @change="load">
             <el-option v-for="s in sourceOptions" :key="s" :value="s" :label="s" />
           </el-select>
+          <el-select v-model="q.mapped" placeholder="映射状态" clearable style="width:120px" @change="load">
+            <el-option value="1" label="已映射" /><el-option value="0" label="未映射(不会跑)" />
+          </el-select>
           <el-button type="primary" @click="load">查询</el-button>
           <el-button type="success" plain @click="dlg = true">添加 POC</el-button>
           <el-upload :show-file-list="false" :auto-upload="true" :http-request="uploadPocs" accept=".yaml,.yml" style="display:inline-block">
             <el-button size="default" type="success" plain :loading="uploading">批量上传</el-button>
           </el-upload>
           <el-button type="warning" plain :loading="deduping" @click="dedupe">一键去重</el-button>
-          <span class="count-tip">共 {{ total }} 条 · 启用 {{ stats.enabled || 0 }}
+          <el-button type="danger" plain :loading="automapping" @click="automap">自动挂指纹</el-button>
+          <span class="count-tip">共 {{ total }} 条 · 启用 {{ stats.enabled || 0 }} · <b style="color:#34d399">已映射 {{ stats.mapped || 0 }}</b>
+            <template v-if="stats.unmapped > 0"> / <b style="color:#f87171">未映射 {{ stats.unmapped }}</b>(引擎不会跑, 点自动挂指纹)</template>
             <template v-if="stats.by_severity">
-              · 严重{{ stats.by_severity.critical || 0 }} / 高{{ stats.by_severity.high || 0 }} / 中{{ stats.by_severity.medium || 0 }}
+              · 严重{{ stats.by_severity.critical || 0 }} / 高{{ stats.by_severity.high || 0 }}
             </template>
           </span>
         </div>
@@ -42,6 +47,12 @@
             <el-table-column label="等级" width="90">
               <template #default="{row}">
                 <span class="sev-tag" :style="sevStyle(row.severity)">{{ row.severity }}</span>
+              </template>
+            </el-table-column>
+            <el-table-column label="映射" width="90">
+              <template #default="{row}">
+                <el-tag v-if="mappedSet[row.template_id]" size="small" type="success" effect="dark">已挂</el-tag>
+                <el-tag v-else size="small" type="danger" effect="plain">未挂</el-tag>
               </template>
             </el-table-column>
             <el-table-column label="来源" width="120" show-overflow-tooltip>
@@ -320,14 +331,30 @@ const tableH = ref(window.innerHeight - 300)
 
 // ---- Tab1 POC列表 ----
 const rows = ref([]), total = ref(0), page = ref(1), ps = ref(50)
-const q = reactive({ search: '', poc_type: '', severity: '', source: '' })
+const q = reactive({ search: '', poc_type: '', severity: '', source: '', mapped: '' })
 const stats = ref({})
 const sourceOptions = ref([])
+const mappedSet = ref({})
+const automapping = ref(false)
 
+async function loadMapped() {
+  try { (await api.get('/pocs/mapped')).forEach(t => { mappedSet.value[t] = true }) } catch {}
+}
 async function load() {
   try {
-    const r = await api.get('/pocs', { params: { page: page.value, page_size: ps.value, ...q } })
+    const params = { page: page.value, page_size: ps.value, search: q.search, poc_type: q.poc_type, severity: q.severity, source: q.source }
+    let r
+    if (q.mapped !== '') {
+      // 内存过滤映射状态(集合在master侧, 前端拉全量id过滤代价高, 走服务端简化: 未映射=搜索排除法不可行, 用/mapped集合+翻页过滤)
+      r = await api.get('/pocs', { params: { ...params, page: 1, page_size: 500, mapped: q.mapped } })
+    } else {
+      r = await api.get('/pocs', { params })
+    }
     rows.value = r.rows || []; total.value = r.total || 0
+    if (q.mapped !== '') {
+      const want = q.mapped === '1'
+      rows.value = rows.value.filter(x => want ? !!mappedSet.value[x.template_id] : !mappedSet.value[x.template_id])
+    }
   } catch { rows.value = [] }
 }
 async function loadStats() {
@@ -335,6 +362,14 @@ async function loadStats() {
     stats.value = await api.get('/pocs/stats')
     sourceOptions.value = Object.keys(stats.value.by_source || {})
   } catch {}
+}
+async function automap() {
+  automapping.value = true
+  try {
+    const r = await api.post('/pocs/automap', {}, { timeout: 300000 })
+    ElMessage.success(`扫描${r.scanned}个未映射POC: 新挂${r.mapped_pocs}个, 涉及${r.mappings_touched}条指纹映射 (总映射${r.mappings_total}条)`)
+    loadMapped(); loadStats(); loadMappings()
+  } catch (e) { ElMessage.error(e?.response?.data?.error || '自动映射失败') } finally { automapping.value = false }
 }
 const dlg = ref(false), saving = ref(false), uploading = ref(false), deduping = ref(false)
 const form = reactive({ name: '', content: '', mapOn: false, finger: '', types: ['root'] })
@@ -602,5 +637,5 @@ function sevStyle(s) {
   return { color: c, borderColor: c, border: '1px solid', borderRadius: '4px', padding: '1px 6px', fontSize: '11px' }
 }
 
-onMounted(() => { load(); loadStats(); loadSources(); loadMappings() })
+onMounted(async () => { await loadMapped(); load(); loadStats(); loadSources(); loadMappings() })
 </script>

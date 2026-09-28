@@ -27,11 +27,13 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"abcd/cluster"
 
 	"github.com/gin-gonic/gin"
+	"github.com/lib/pq"
 	"gopkg.in/yaml.v3"
 )
 
@@ -301,7 +303,25 @@ func handlePocStats(c *gin.Context) {
 	db.QueryRow(`SELECT count(*) FROM pocs WHERE enabled=1`).Scan(&enabled)
 	out["total"] = total
 	out["enabled"] = enabled
+	// 映射覆盖统计(v76d): 有映射才会被引擎跑
+	mset := mappedTemplateSet()
+	var mappedCnt int
+	db.QueryRow(`SELECT count(*) FROM pocs WHERE template_id = ANY($1)`, pqArray(idsOfSet(mset))).Scan(&mappedCnt)
+	out["mapped"] = mappedCnt
+	out["unmapped"] = total - mappedCnt
 	c.JSON(200, out)
+}
+
+func idsOfSet(set map[string]bool) []string {
+	out := make([]string, 0, len(set))
+	for k := range set {
+		out = append(out, k)
+	}
+	return out
+}
+
+func pqArray(arr []string) interface{} {
+	return pq.Array(arr)
 }
 
 // handleAddPoc 手动添加: {"name":"x.yaml","content":"...","source":"custom"}
@@ -685,6 +705,10 @@ func pullGithubSource(src PocSourceRow) (added, updated, skipped int, err error)
 	}
 	db.Exec(`UPDATE poc_sources SET last_sync=now(), last_added=$1, last_updated=$2, last_skipped=$3,
 		last_error='', branch=$4 WHERE id=$5`, added, updated, skipped, branch, src.ID)
+	// 拉完自动挂指纹映射: 无映射的POC引擎不会跑(v76d)
+	if added > 0 {
+		autoMapPocs()
+	}
 	return added, updated, skipped, nil
 }
 
@@ -1212,6 +1236,210 @@ func buildWorkflowYaml() ([]byte, error) {
 }
 
 
+
+// ---------- 自动指纹映射(v76d: 无映射的POC引擎不会跑, 导入必须自动挂指纹) ----------
+
+var (
+	builtinMappedOnce sync.Once
+	builtinMappedSet  map[string]bool // 内置workflow.yaml已挂的模板ID集合
+)
+
+// loadBuiltinMapped 惰性解析内置workflow.yaml的全部pocs引用(引擎侧天然会跑的模板)
+func loadBuiltinMapped() {
+	builtinMappedOnce.Do(func() {
+		builtinMappedSet = map[string]bool{}
+		var wf map[string]interface{}
+		if err := yaml.Unmarshal(embedWorkflowYaml, &wf); err != nil {
+			return
+		}
+		for _, v := range wf {
+			m, ok := v.(map[string]interface{})
+			if !ok {
+				continue
+			}
+			if pl, ok := m["pocs"].([]interface{}); ok {
+				for _, p := range pl {
+					if s, ok := p.(string); ok {
+						builtinMappedSet[s] = true
+					}
+				}
+			}
+		}
+	})
+}
+
+// mappedTemplateSet 当前全部已映射模板ID(自定义映射 + 内置映射)
+func mappedTemplateSet() map[string]bool {
+	loadBuiltinMapped()
+	set := make(map[string]bool, len(builtinMappedSet))
+	for k := range builtinMappedSet {
+		set[k] = true
+	}
+	rows, err := db.Query(`SELECT pocs FROM poc_mappings WHERE enabled=1`)
+	if err == nil {
+		defer rows.Close()
+		for rows.Next() {
+			var pocs string
+			if rows.Scan(&pocs) == nil {
+				for _, p := range splitList(pocs) {
+					set[p] = true
+				}
+			}
+		}
+	}
+	return set
+}
+
+var fingerNormOnce sync.Once
+var fingerNormIndex map[string][]string // 归一化指纹名 -> 原始指纹名(可能多条)
+
+func normKey(s string) string {
+	s = strings.ToLower(s)
+	for _, ch := range []string{"-", "_", " ", ".", "/"} {
+		s = strings.ReplaceAll(s, ch, "")
+	}
+	return s
+}
+
+// loadFingerIndex 指纹名归一化索引(精确匹配层)
+func loadFingerIndex() {
+	fingerNormOnce.Do(func() {
+		fingerNormIndex = map[string][]string{}
+		var fingers map[string]interface{}
+		if err := yaml.Unmarshal(embedFingerYaml, &fingers); err != nil {
+			return
+		}
+		for k := range fingers {
+			if strings.ContainsAny(k, "\x00") || k == "" {
+				continue
+			}
+			nk := normKey(k)
+			fingerNormIndex[nk] = append(fingerNormIndex[nk], k)
+		}
+	})
+}
+
+// candidateWords 从模板提取映射候选词: tags + classification(cpe vendor/product)
+func candidateWords(tags, content string) []string {
+	words := splitList(tags)
+	// classification: cpe23uri cpe:2.3:a:vendor:product:... -> vendor/product
+	var cls struct {
+		Classification struct {
+			CPE23URI []string `yaml:"cpe23uri"`
+		} `yaml:"classification"`
+	}
+	if err := yaml.Unmarshal([]byte(content), &cls); err == nil {
+		for _, cpe := range cls.Classification.CPE23URI {
+			parts := strings.Split(cpe, ":")
+			if len(parts) >= 5 {
+				if v := parts[3]; v != "" && v != "a" && v != "o" && v != "h" {
+					words = append(words, v, v+"-"+parts[4])
+				}
+				if p := parts[4]; p != "" {
+					words = append(words, p)
+				}
+			}
+		}
+	}
+	out := []string{}
+	seen := map[string]bool{}
+	for _, w := range words {
+		w = strings.ToLower(strings.TrimSpace(w))
+		if w == "" || seen[w] || len(w) < 3 {
+			continue
+		}
+		seen[w] = true
+		out = append(out, w)
+	}
+	return out
+}
+
+// matchFingers 候选词→指纹名: 全等优先, 次之首尾包含(防大范围误挂截断到5)
+func matchFingers(words []string) []string {
+	loadFingerIndex()
+	type fn struct{ norm, raw string }
+	all := make([]fn, 0, len(fingerNormIndex))
+	for nk, raws := range fingerNormIndex {
+		for _, raw := range raws {
+			all = append(all, fn{nk, raw})
+		}
+	}
+	var exact, fuzzy []string
+	for _, w := range words {
+		wn := normKey(w)
+		for _, f := range all {
+			if f.norm == wn {
+				exact = append(exact, f.raw)
+			} else if len(wn) >= 4 && (strings.HasPrefix(f.norm, wn) || strings.HasSuffix(f.norm, wn)) {
+				fuzzy = append(fuzzy, f.raw)
+			}
+		}
+	}
+	res := splitList(joinList(append(exact, fuzzy...)))
+	if len(res) > 5 { // 单模板最多挂5指纹, 防泛词误挂大范围
+		res = res[:5]
+	}
+	return res
+}
+
+// autoMapPocs 全量自动映射: 未映射模板→匹配指纹→merge映射。返回统计。
+func autoMapPocs() (scanned, mapped, touched int) {
+	mappedSet := mappedTemplateSet()
+	rows, err := db.Query(`SELECT template_id, tags, content FROM pocs`)
+	if err != nil {
+		return 0, 0, 0
+	}
+	defer rows.Close()
+	type p struct {
+		tid, tags, body string
+	}
+	var todo []p
+	for rows.Next() {
+		var x p
+		if rows.Scan(&x.tid, &x.tags, &x.body) == nil {
+			if x.tid != "" && !mappedSet[x.tid] {
+				todo = append(todo, x)
+			}
+		}
+	}
+	rows.Close()
+	scanned = len(todo)
+	byFinger := map[string][]string{} // 指纹聚合批量写, 减少UPSERT
+	for _, x := range todo {
+		fingers := matchFingers(candidateWords(x.tags, x.body))
+		if len(fingers) == 0 {
+			continue
+		}
+		mapped++
+		for _, f := range fingers {
+			byFinger[f] = append(byFinger[f], x.tid)
+		}
+	}
+	for f, pocs := range byFinger {
+		if err := mergeMappingPocs(f, "root", pocs); err == nil {
+			touched++
+		}
+	}
+	return scanned, mapped, touched
+}
+
+// handleAutoMapPocs 手动触发全量自动映射
+func handleAutoMapPocs(c *gin.Context) {
+	scanned, mapped, touched := autoMapPocs()
+	total := 0
+	db.QueryRow(`SELECT count(*) FROM poc_mappings`).Scan(&total)
+	c.JSON(200, gin.H{"scanned": scanned, "mapped_pocs": mapped, "mappings_touched": touched, "mappings_total": total})
+}
+
+// handlePocMappedStatus 已映射模板ID集合(前端标注映射状态)
+func handlePocMappedStatus(c *gin.Context) {
+	set := mappedTemplateSet()
+	out := make([]string, 0, len(set))
+	for k := range set {
+		out = append(out, k)
+	}
+	c.JSON(200, out)
+}
 
 // StartPocSyncJanitor 低频定时: auto_sync=1且到期的源自动pull(照StartNotifyJanitor姿势)
 func StartPocSyncJanitor(ctx context.Context) {
