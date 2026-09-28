@@ -725,6 +725,7 @@ func pullGithubSource(src PocSourceRow) (added, updated, skipped int, err error)
 	// 拉完自动挂指纹映射: 无映射的POC引擎不会跑(v76d)
 	if added > 0 {
 		autoMapPocs()
+		scheduleAutoDeploy() // 新POC自动分发节点(v76i: pull路径补上, 手动路径v76f已有)
 	}
 	return added, updated, skipped, nil
 }
