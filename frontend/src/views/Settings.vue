@@ -74,7 +74,7 @@ import { ref, reactive, onMounted } from 'vue'
 import { ElMessage } from 'element-plus'
 import { api } from '../api'
 const wh = ref(''), saving = ref(false), testing = ref(false)
-const form = reactive({ hunter_key: '', fofa_key: '', quake_key: '', poc_auto_deploy: true, github_proxy: '', master_url: '' })
+const form = reactive({ hunter_key: '', fofa_key: '', quake_key: '', poc_auto_deploy: true, poc_auto_general: true, github_proxy: '', master_url: '' })
 onMounted(async () => {
   try {
     const r = await api.get('/settings')
@@ -83,6 +83,7 @@ onMounted(async () => {
     form.fofa_key = r.fofa_key || ''
     form.quake_key = r.quake_key || ''
     form.poc_auto_deploy = r.poc_auto_deploy !== '0'
+    form.poc_auto_general = r.poc_auto_general !== '0'
     form.github_proxy = r.github_proxy || ''
     form.master_url = r.master_url || ''
   } catch {}
@@ -90,7 +91,7 @@ onMounted(async () => {
 async function save() {
   saving.value = true
   try {
-    await api.put('/settings', { webhook_url: wh.value.trim(), ...form, poc_auto_deploy: form.poc_auto_deploy ? '1' : '0' })
+    await api.put('/settings', { webhook_url: wh.value.trim(), ...form, poc_auto_deploy: form.poc_auto_deploy ? '1' : '0', poc_auto_general: form.poc_auto_general ? '1' : '0' })
     ElMessage.success('已保存, 全节点即配即用')
   } catch { ElMessage.error('保存失败') } finally { saving.value = false }
 }
