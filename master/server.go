@@ -125,6 +125,8 @@ func Run() {
 		api.POST("/pocs/batch", handleBatchPocs)
 		api.POST("/pocs/upload", handleUploadPocs)
 		api.POST("/pocs/dedupe", handleDedupePocs)
+		api.POST("/pocs/automap", handleAutoMapPocs)
+		api.GET("/pocs/mapped", handlePocMappedStatus)
 		api.POST("/pocs/deploy", handleDeployPocs)
 		api.POST("/pocs/export-local", handleExportToLocal)
 		api.PUT("/pocs/:id", handleUpdatePoc)
