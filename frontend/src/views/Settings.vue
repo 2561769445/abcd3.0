@@ -38,6 +38,16 @@
             <el-button size="small" :loading="tk==='quake'" @click="testKey('quake')">验证</el-button>
           </div>
         </el-form-item>
+        <el-form-item label="POC自动分发">
+          <el-switch v-model="form.poc_auto_deploy" />
+          <span style="margin-left:8px;color:var(--muted);font-size:12px">POC/映射入库后1分钟自动推送到全部在线节点(关掉则手动点分发)</span>
+        </el-form-item>
+        <el-form-item label="GitHub代理">
+          <el-input v-model="form.github_proxy" placeholder="如 https://ghproxy.net/ 留空=直连" clearable style="max-width:340px" />
+        </el-form-item>
+        <el-form-item label="master地址">
+          <el-input v-model="form.master_url" placeholder="节点curl下载POC包用的地址, 如 http://36.134.185.96:6379" clearable style="max-width:340px" />
+        </el-form-item>
         <el-form-item>
           <el-button type="primary" :loading="saving" @click="save">保存全部</el-button>
         </el-form-item>
@@ -64,7 +74,7 @@ import { ref, reactive, onMounted } from 'vue'
 import { ElMessage } from 'element-plus'
 import { api } from '../api'
 const wh = ref(''), saving = ref(false), testing = ref(false)
-const form = reactive({ hunter_key: '', fofa_key: '', quake_key: '' })
+const form = reactive({ hunter_key: '', fofa_key: '', quake_key: '', poc_auto_deploy: true, github_proxy: '', master_url: '' })
 onMounted(async () => {
   try {
     const r = await api.get('/settings')
@@ -72,12 +82,15 @@ onMounted(async () => {
     form.hunter_key = r.hunter_key || ''
     form.fofa_key = r.fofa_key || ''
     form.quake_key = r.quake_key || ''
+    form.poc_auto_deploy = r.poc_auto_deploy !== '0'
+    form.github_proxy = r.github_proxy || ''
+    form.master_url = r.master_url || ''
   } catch {}
 })
 async function save() {
   saving.value = true
   try {
-    await api.put('/settings', { webhook_url: wh.value.trim(), ...form })
+    await api.put('/settings', { webhook_url: wh.value.trim(), ...form, poc_auto_deploy: form.poc_auto_deploy ? '1' : '0' })
     ElMessage.success('已保存, 全节点即配即用')
   } catch { ElMessage.error('保存失败') } finally { saving.value = false }
 }
