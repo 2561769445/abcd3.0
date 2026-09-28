@@ -51,7 +51,8 @@
             </el-table-column>
             <el-table-column label="映射" width="90">
               <template #default="{row}">
-                <el-tag v-if="mappedSet[row.template_id]" size="small" type="success" effect="dark">已挂</el-tag>
+                <el-tag v-if="row.poc_type && row.poc_type.includes('workflow')" size="small" type="info" effect="plain">组合</el-tag>
+                <el-tag v-else-if="mappedSet[row.template_id]" size="small" type="success" effect="dark">已挂</el-tag>
                 <el-tag v-else size="small" type="danger" effect="plain">未挂</el-tag>
               </template>
             </el-table-column>
@@ -353,7 +354,7 @@ async function load() {
     rows.value = r.rows || []; total.value = r.total || 0
     if (q.mapped !== '') {
       const want = q.mapped === '1'
-      rows.value = rows.value.filter(x => want ? !!mappedSet.value[x.template_id] : !mappedSet.value[x.template_id])
+      rows.value = rows.value.filter(x => (x.poc_type && x.poc_type.includes('workflow')) ? false : (want ? !!mappedSet.value[x.template_id] : !mappedSet.value[x.template_id]))
     }
   } catch { rows.value = [] }
 }

@@ -303,12 +303,14 @@ func handlePocStats(c *gin.Context) {
 	db.QueryRow(`SELECT count(*) FROM pocs WHERE enabled=1`).Scan(&enabled)
 	out["total"] = total
 	out["enabled"] = enabled
-	// 映射覆盖统计(v76d): 有映射才会被引擎跑
+	// 映射覆盖统计(v76d): 有映射才会被引擎跑(workflow组合模板自身无需挂, 不计入未映射)
 	mset := mappedTemplateSet()
-	var mappedCnt int
+	var mappedCnt, wfCnt int
 	db.QueryRow(`SELECT count(*) FROM pocs WHERE template_id = ANY($1)`, pqArray(idsOfSet(mset))).Scan(&mappedCnt)
+	db.QueryRow(`SELECT count(*) FROM pocs WHERE poc_type LIKE '%workflow%'`).Scan(&wfCnt)
 	out["mapped"] = mappedCnt
-	out["unmapped"] = total - mappedCnt
+	out["unmapped"] = total - mappedCnt - wfCnt
+	out["workflows"] = wfCnt
 	c.JSON(200, out)
 }
 
@@ -1319,9 +1321,33 @@ func loadFingerIndex() {
 	})
 }
 
-// candidateWords 从模板提取映射候选词: tags + classification(cpe vendor/product)
-func candidateWords(tags, content string) []string {
+// 模板ID分词停用词: 漏洞类型词不参与指纹匹配(防 cve-2026-x 分出cve乱挂)
+var tidStopWords = map[string]bool{
+	"cve": true, "cnvd": true, "rce": true, "lfi": true, "xss": true, "ssrf": true,
+	"sql": true, "sqli": true, "unauth": true, "unauthed": true, "upload": true,
+	"bypass": true, "detect": true, "info": true, "leak": true, "login": true,
+	"file": true, "exec": true, "warning": true, "poc": true, "exp": true,
+	"vuln": true, "arbitrary": true, "remote": true, "code": true, "injection": true,
+	"disclosure": true, "traversal": true, "takeover": true, "default": true,
+	"weak": true, "auth": true, "exposure": true, "backup": true, "download": true,
+}
+
+// candidateWords 从模板提取映射候选词: 模板ID分词(产品名通常在开头) + tags + classification(cpe vendor/product)
+func candidateWords(tid, tags, content string) []string {
 	words := splitList(tags)
+	// 模板ID分词: nacos-auth-bypass -> "nacos", "nacos-auth"; 遇停用词即停(其后再无产品名)
+	seg := strings.FieldsFunc(strings.ToLower(tid), func(r rune) bool { return r == '-' || r == '_' })
+	acc := ""
+	for i := 0; i < len(seg) && i < 3; i++ {
+		if tidStopWords[seg[i]] {
+			break
+		}
+		if i > 0 {
+			acc += "-"
+		}
+		acc += seg[i]
+		words = append(words, acc)
+	}
 	// classification: cpe23uri cpe:2.3:a:vendor:product:... -> vendor/product
 	var cls struct {
 		Classification struct {
@@ -1382,10 +1408,11 @@ func matchFingers(words []string) []string {
 	return res
 }
 
-// autoMapPocs 全量自动映射: 未映射模板→匹配指纹→merge映射。返回统计。
+// autoMapPocs 全量自动映射: 未映射模板→匹配指纹→merge映射。workflow组合模板跳过(引用子模板, 自身无需挂)。返回统计。
 func autoMapPocs() (scanned, mapped, touched int) {
 	mappedSet := mappedTemplateSet()
-	rows, err := db.Query(`SELECT template_id, tags, content FROM pocs`)
+	rows, err := db.Query(`SELECT template_id, tags, content FROM pocs
+		WHERE template_id <> '' AND (poc_type IS NULL OR poc_type NOT LIKE '%workflow%')`)
 	if err != nil {
 		return 0, 0, 0
 	}
@@ -1406,7 +1433,7 @@ func autoMapPocs() (scanned, mapped, touched int) {
 	scanned = len(todo)
 	byFinger := map[string][]string{} // 指纹聚合批量写, 减少UPSERT
 	for _, x := range todo {
-		fingers := matchFingers(candidateWords(x.tags, x.body))
+		fingers := matchFingers(candidateWords(x.tid, x.tags, x.body))
 		if len(fingers) == 0 {
 			continue
 		}
