@@ -349,7 +349,11 @@ func handleAddPoc(c *gin.Context) {
 		c.JSON(500, gin.H{"error": err.Error()})
 		return
 	}
-	c.JSON(200, gin.H{"status": status, "name": sanitizePocName(req.Name)})
+	// 导入即对上: 即时自动挂指纹(v76f)
+	meta := parsePocMeta(req.Content)
+	fingers := autoMapSingle(meta.TemplateID, meta.Tags, req.Content)
+	scheduleAutoDeploy()
+	c.JSON(200, gin.H{"status": status, "name": sanitizePocName(req.Name), "auto_mapped": fingers})
 }
 
 // handleUploadPocs 批量上传yaml(POST multipart, file字段可重复)
@@ -364,6 +368,7 @@ func handleUploadPocs(c *gin.Context) {
 		source = "custom"
 	}
 	added, updated, skipped, invalid := 0, 0, 0, 0
+	var mappedFingers []string
 	for _, fh := range form.File["file"] {
 		if fh.Size > 1024*1024 { // 单文件1MB上限
 			invalid++
@@ -381,6 +386,8 @@ func handleUploadPocs(c *gin.Context) {
 			invalid++
 			continue
 		}
+		meta := parsePocMeta(string(b))
+		mappedFingers = append(mappedFingers, autoMapSingle(meta.TemplateID, meta.Tags, string(b))...)
 		switch st {
 		case "added":
 			added++
@@ -390,7 +397,11 @@ func handleUploadPocs(c *gin.Context) {
 			skipped++
 		}
 	}
-	c.JSON(200, gin.H{"added": added, "updated": updated, "skipped": skipped, "invalid": invalid})
+	if added+updated > 0 {
+		scheduleAutoDeploy()
+	}
+	c.JSON(200, gin.H{"added": added, "updated": updated, "skipped": skipped, "invalid": invalid,
+		"auto_mapped": splitList(joinList(mappedFingers))})
 }
 
 func handleUpdatePoc(c *gin.Context) {
@@ -1099,6 +1110,7 @@ func handleBatchPocs(c *gin.Context) {
 			resp["mapped"] = gin.H{"finger": strings.TrimSpace(req.Finger), "pocs": len(templateIDs)}
 		}
 	}
+	scheduleAutoDeploy()
 	c.JSON(200, resp)
 }
 
@@ -1448,6 +1460,77 @@ func autoMapPocs() (scanned, mapped, touched int) {
 		}
 	}
 	return scanned, mapped, touched
+}
+
+// autoMapSingle 单模板即时挂指纹(手动上传路径): 返回挂上的指纹列表
+func autoMapSingle(tid, tags, content string) []string {
+	if tid == "" {
+		return nil
+	}
+	mappedSet := mappedTemplateSet()
+	if mappedSet[tid] {
+		return nil // 已挂
+	}
+	fingers := matchFingers(candidateWords(tid, tags, content))
+	for _, f := range fingers {
+		_ = mergeMappingPocs(f, "root", []string{tid})
+	}
+	return fingers
+}
+
+// ---------- 自动分发(v76f: 导入即对上, 导入即可扫) ----------
+
+var (
+	autoDeployTimer *time.Timer
+	autoDeployMu    sync.Mutex
+)
+
+// scheduleAutoDeploy 防抖自动分发: 60s窗口内多次入库只触发一次全量分发
+// (settings poc_auto_deploy=0可关; deploy幂等: 全量enabled POC+映射重推节点)
+func scheduleAutoDeploy() {
+	if getSetting("poc_auto_deploy") == "0" {
+		return
+	}
+	autoDeployMu.Lock()
+	defer autoDeployMu.Unlock()
+	if autoDeployTimer != nil {
+		autoDeployTimer.Stop() // 重置窗口, 合并爆发
+	}
+	autoDeployTimer = time.AfterFunc(60*time.Second, func() {
+		fname, count, err := exportPocsTar()
+		if err != nil {
+			return
+		}
+		base := strings.TrimSpace(getSetting("master_url"))
+		if base == "" {
+			base = "http://127.0.0.1:6379"
+		}
+		base = strings.TrimSuffix(base, "/")
+		dlURL := base + "/dl/" + fname + "?k=" + installKey
+		nodeRows, err := db.Query(`SELECT id FROM nodes WHERE online=true`)
+		if err != nil {
+			return
+		}
+		var nodeIDs []string
+		for nodeRows.Next() {
+			var id string
+			if nodeRows.Scan(&id) == nil {
+				nodeIDs = append(nodeIDs, id)
+			}
+		}
+		nodeRows.Close()
+		cmd := fmt.Sprintf(`mkdir -p /opt/config/pocs && curl -fsSL --connect-timeout 20 %s -o /tmp/abcd_pocs.tar.gz && tar -xzf /tmp/abcd_pocs.tar.gz -C /opt/config/pocs && if [ -f /opt/config/pocs/._abcd_workflow_.yaml ]; then mv -f /opt/config/pocs/._abcd_workflow_.yaml /opt/config/workflow.yaml; fi; rm -f /tmp/abcd_pocs.tar.gz && echo POC-DEPLOY-OK $(find /opt/config/pocs -name '*.yaml' | wc -l)`, dlURL)
+		ctx := context.Background()
+		for _, nid := range nodeIDs {
+			execID := "e" + time.Now().Format("20060102150405") + randSuffix()
+			cm := cluster.CtrlMessage{Action: "exec", Cmd: cmd, ExecID: execID, Timeout: 300}
+			cm.Sig = cluster.SignCtrl(ctrlSecret, &cm)
+			msg, _ := marshalJSON(cm)
+			rdb.Publish(ctx, cluster.CtrlChannelPre+nid, string(msg))
+			// fire-and-forget: 不等回执(节点自会执行; 失败下次手动分发兜底)
+		}
+		stdLog(fmt.Sprintf("[poc-auto-deploy] %d POCs -> %d nodes (file=%s)", count, len(nodeIDs), fname))
+	})
 }
 
 // handleAutoMapPocs 手动触发全量自动映射

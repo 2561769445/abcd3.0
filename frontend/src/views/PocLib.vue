@@ -379,22 +379,23 @@ async function save() {
   if (!form.content.trim()) return ElMessage.warning('内容为空')
   saving.value = true
   try {
+    let r
     if (form.mapOn) {
       // 一键: POC入库+挂映射
       if (!form.finger.trim()) return ElMessage.warning('已开启映射, 请填指纹名')
-      const r = await api.post('/pocs/batch', {
+      r = await api.post('/pocs/batch', {
         pocs: [{ name: form.name, content: form.content }],
         finger: form.finger.trim(), types: form.types
       })
-      const m = { added: '新入库', updated: '同模板已更新', skipped: '重复内容跳过' }
-      ElMessage.success(`${m.added === undefined ? '' : ''}POC ${r.added}新/${r.updated}更/${r.skipped}跳 · 已挂映射 [${form.finger}] ${r.mapped?.pocs || 0} 个POC`)
+      ElMessage.success(`POC ${r.added}新/${r.updated}更/${r.skipped}跳 · 已挂映射 [${form.finger}] · 将自动分发到节点`)
     } else {
-      const r = await api.post('/pocs', { name: form.name, content: form.content })
+      r = await api.post('/pocs', { name: form.name, content: form.content })
       const m = { added: '新入库', updated: '已有同模板, 已更新为新版本', skipped: '重复内容, 已跳过' }
-      ElMessage.success((m[r.status] || r.status) + ': ' + r.name)
+      const auto = (r.auto_mapped || []).join(', ')
+      ElMessage.success({ message: (m[r.status] || r.status) + ': ' + r.name + (auto ? ` · 已自动挂指纹: ${auto}` : ' · 未匹配到指纹(可到指纹映射手动挂)') + ' · 1分钟后自动分发节点', duration: 8000 })
     }
     dlg.value = false; form.name = ''; form.content = ''; form.mapOn = false; form.finger = ''; form.types = ['root']
-    load(); loadStats(); loadMappings()
+    loadMapped(); load(); loadStats(); loadMappings()
   } catch (e) { ElMessage.error(e?.response?.data?.error || '入库失败') } finally { saving.value = false }
 }
 

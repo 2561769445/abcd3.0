@@ -1069,6 +1069,10 @@ func handleGetSettings(c *gin.Context) {
 		"hunter_key":  getSetting("hunter_key"),
 		"fofa_key":    getSetting("fofa_key"),
 		"quake_key":   getSetting("quake_key"),
+		"github_proxy": getSetting("github_proxy"),
+		"github_token": getSetting("github_token"),
+		"master_url":   getSetting("master_url"),
+		"poc_auto_deploy": getSetting("poc_auto_deploy"),
 	})
 }
 
@@ -1102,10 +1106,14 @@ func syncAPIConfigRedis() {
 
 func handlePutSettings(c *gin.Context) {
 	var req struct {
-		WebhookURL string `json:"webhook_url"`
-		HunterKey  string `json:"hunter_key"`
-		FofaKey    string `json:"fofa_key"`
-		QuakeKey   string `json:"quake_key"`
+		WebhookURL     string `json:"webhook_url"`
+		HunterKey      string `json:"hunter_key"`
+		FofaKey        string `json:"fofa_key"`
+		QuakeKey       string `json:"quake_key"`
+		GithubProxy    string `json:"github_proxy"`
+		GithubToken    string `json:"github_token"`
+		MasterURL      string `json:"master_url"`
+		PocAutoDeploy  string `json:"poc_auto_deploy"`
 	}
 	if err := c.BindJSON(&req); err != nil {
 		c.JSON(400, gin.H{"error": "参数错误"})
@@ -1116,6 +1124,20 @@ func handlePutSettings(c *gin.Context) {
 	putSetting("hunter_key", req.HunterKey)
 	putSetting("fofa_key", req.FofaKey)
 	putSetting("quake_key", req.QuakeKey)
+	if req.GithubProxy != "" || req.GithubToken != "" || req.MasterURL != "" || req.PocAutoDeploy != "" {
+		if req.GithubProxy != "" {
+			putSetting("github_proxy", req.GithubProxy)
+		}
+		if req.GithubToken != "" {
+			putSetting("github_token", req.GithubToken)
+		}
+		if req.MasterURL != "" {
+			putSetting("master_url", strings.TrimSuffix(req.MasterURL, "/"))
+		}
+		if req.PocAutoDeploy != "" {
+			putSetting("poc_auto_deploy", req.PocAutoDeploy)
+		}
+	}
 	syncAPIConfigRedis()
 	c.JSON(200, gin.H{"ok": true})
 }
