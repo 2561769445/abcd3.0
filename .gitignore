@@ -29,3 +29,6 @@ deploy/kill_test_state.json
 deploy/running_before_v65d.txt
 deploy/test2_targets.json
 deploy/watch_pull_v65.py
+deploy/secrets_v*.txt
+deploy/conv_ehole.py
+deploy/bigtest*.bin
