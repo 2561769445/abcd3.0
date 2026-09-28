@@ -46,6 +46,10 @@ var embedFingerYaml []byte
 //go:embed config/workflow.yaml
 var embedWorkflowYaml []byte
 
+//
+//go:embed config/ehole_finger.yaml
+var embedEholeFingerYaml []byte
+
 // ---------- POC 元信息解析 ----------
 
 type pocMeta struct {
@@ -802,6 +806,11 @@ func exportPocsTar() (string, int, error) {
 		tw.WriteHeader(&tar.Header{Name: "._abcd_workflow_.yaml", Mode: 0o644, Size: int64(len(wf)), ModTime: time.Now()})
 		tw.Write(wf)
 	}
+	// 补充指纹随包分发(v76h): poc-*产品指纹, 节点/opt/config/finger.yaml与内嵌合并
+	if fr, err := buildFingerYaml(); err == nil && fr != nil {
+		tw.WriteHeader(&tar.Header{Name: "._abcd_finger_.yaml", Mode: 0o644, Size: int64(len(fr)), ModTime: time.Now()})
+		tw.Write(fr)
+	}
 	return fname, len(all), nil
 }
 
@@ -848,7 +857,8 @@ func handleDeployPocs(c *gin.Context) {
 		clearCmd = "rm -rf /opt/config/pocs && "
 	}
 	// 映射文件挪到/opt/config/workflow.yaml(全量重写幂等; 无映射条目时tar里没有该文件, mv -f兜底不报错)
-	cmd := fmt.Sprintf(`%smkdir -p /opt/config/pocs && curl -fsSL --connect-timeout 20 %s -o /tmp/abcd_pocs.tar.gz && tar -xzf /tmp/abcd_pocs.tar.gz -C /opt/config/pocs && if [ -f /opt/config/pocs/._abcd_workflow_.yaml ]; then mv -f /opt/config/pocs/._abcd_workflow_.yaml /opt/config/workflow.yaml; fi; rm -f /tmp/abcd_pocs.tar.gz && echo POC-DEPLOY-OK $(find /opt/config/pocs -name '*.yaml' | wc -l)`,
+	// 补充指纹挪到/opt/config/finger.yaml(v76h: 纯指纹驱动, 引擎自动与内嵌合并)
+	cmd := fmt.Sprintf(`%smkdir -p /opt/config/pocs && curl -fsSL --connect-timeout 20 %s -o /tmp/abcd_pocs.tar.gz && tar -xzf /tmp/abcd_pocs.tar.gz -C /opt/config/pocs && if [ -f /opt/config/pocs/._abcd_workflow_.yaml ]; then mv -f /opt/config/pocs/._abcd_workflow_.yaml /opt/config/workflow.yaml; fi; if [ -f /opt/config/pocs/._abcd_finger_.yaml ]; then mv -f /opt/config/pocs/._abcd_finger_.yaml /opt/config/finger.yaml; fi; rm -f /tmp/abcd_pocs.tar.gz && echo POC-DEPLOY-OK $(find /opt/config/pocs -name '*.yaml' | wc -l)`,
 		clearCmd, dlURL)
 
 	results := []gin.H{}
@@ -1133,6 +1143,12 @@ func handlePocFingers(c *gin.Context) {
 			add(k)
 		}
 	}
+	var ehole map[string]interface{}
+	if err := yaml.Unmarshal(embedEholeFingerYaml, &ehole); err == nil {
+		for k := range ehole {
+			add(k)
+		}
+	}
 	// 资产库真实识别过的指纹(finger字段逗号分隔多值)
 	if rows, err := db.Query(`SELECT DISTINCT finger FROM assets WHERE finger <> '' LIMIT 3000`); err == nil {
 		for rows.Next() {
@@ -1315,21 +1331,25 @@ func normKey(s string) string {
 	return s
 }
 
-// loadFingerIndex 指纹名归一化索引(精确匹配层)
+// loadFingerIndex 指纹名归一化索引(内置finger.yaml + EHole扩容1.8万产品, v76h)
 func loadFingerIndex() {
 	fingerNormOnce.Do(func() {
 		fingerNormIndex = map[string][]string{}
-		var fingers map[string]interface{}
-		if err := yaml.Unmarshal(embedFingerYaml, &fingers); err != nil {
-			return
-		}
-		for k := range fingers {
-			if strings.ContainsAny(k, "\x00") || k == "" {
-				continue
+		addSrc := func(data []byte) {
+			var fingers map[string]interface{}
+			if err := yaml.Unmarshal(data, &fingers); err != nil {
+				return
 			}
-			nk := normKey(k)
-			fingerNormIndex[nk] = append(fingerNormIndex[nk], k)
+			for k := range fingers {
+				if strings.ContainsAny(k, "\x00") || k == "" {
+					continue
+				}
+				nk := normKey(k)
+				fingerNormIndex[nk] = append(fingerNormIndex[nk], k)
+			}
 		}
+		addSrc(embedFingerYaml)
+		addSrc(embedEholeFingerYaml)
 	})
 }
 
@@ -1459,9 +1479,8 @@ func autoMapPocs() (scanned, mapped, touched int) {
 			touched++
 		}
 	}
-	// 兜底(v76g): 指纹库无该产品的critical/high POC挂General-Poc-AutoHigh通用组
-	// 引擎机制: General-Poc-*不看指纹, 所有Web目标都跑 → 漏报归零(代价=每目标多几百模板)
-	if getSetting("poc_auto_general") != "0" {
+	// 兜底(v76h): 默认纯指纹驱动; 显式开启才挂General-Poc-AutoHigh(所有Web目标跑, 高危零漏报但慢)
+	if getSetting("poc_auto_general") == "1" {
 		mset2 := mappedTemplateSet()
 		var genPocs []string
 		rows2, _ := db.Query(`SELECT template_id, severity FROM pocs
@@ -1480,8 +1499,183 @@ func autoMapPocs() (scanned, mapped, touched int) {
 		if len(genPocs) > 0 {
 			_ = mergeMappingPocs("General-Poc-AutoHigh", "root", genPocs)
 		}
+	} else {
+		// 纯指纹路线(v76h): 挂不上的→从模板自身特征生成补充指纹(poc-产品名)+同名映射成对
+		autoGenFingers()
 	}
 	return scanned, mapped, touched
+}
+
+// ---------- POC反向生成指纹(v76h: 纯指纹驱动, 引擎磁盘finger.yaml自动合并) ----------
+//
+// 原理: detect/tech类模板的matcher就是产品首页特征(body/header/title词),
+// 转译成finger规则; 指纹名统一 poc-{产品名} 与映射键同名成对 → 识别命中即精准跑。
+// 质量门槛: 仅tags含detect/tech/panel或根路径探测型模板参与(漏洞特征词不做指纹)。
+
+type supFinger struct {
+	Name  string   // poc-{产品名}
+	Rules []string // finger规则行
+}
+
+// genFingerFromPoc 单模板→补充指纹。ok=false表示该模板不适合生成。
+func genFingerFromPoc(tid, tags, content string) (supFinger, bool) {
+	// 门槛: detect/tech/panel类 或 模板ID带detection
+	tl := strings.ToLower(tags + "," + tid)
+	isDetect := strings.Contains(tl, "detect") || strings.Contains(tl, "tech") ||
+		strings.Contains(tl, "panel") || strings.Contains(tl, "login-page")
+	if !isDetect {
+		return supFinger{}, false
+	}
+	// 产品名: 模板ID首段(非停用词) 或 tags首词
+	product := ""
+	seg := strings.FieldsFunc(strings.ToLower(tid), func(r rune) bool { return r == '-' || r == '_' })
+	for _, s := range seg {
+		if !tidStopWords[s] && len(s) >= 3 {
+			product = s
+			break
+		}
+	}
+	if product == "" {
+		for _, t := range splitList(tags) {
+			tl := strings.ToLower(t)
+			if !tidStopWords[tl] && len(tl) >= 3 && tl != "detect" && tl != "tech" && tl != "panel" {
+				product = tl
+				break
+			}
+		}
+	}
+	if product == "" {
+		return supFinger{}, false
+	}
+	// matcher→规则: word+part(body/header/title)
+	var tpl struct {
+		HTTP []struct {
+			Matchers []struct {
+				Type  string   `yaml:"type"`
+				Part  string   `yaml:"part"`
+				Words []string `yaml:"words"`
+			} `yaml:"matchers"`
+		} `yaml:"http"`
+	}
+	if err := yaml.Unmarshal([]byte(content), &tpl); err != nil || len(tpl.HTTP) == 0 {
+		return supFinger{}, false
+	}
+	seen := map[string]bool{}
+	rules := []string{}
+	for _, h := range tpl.HTTP {
+		for _, m := range h.Matchers {
+			if m.Type != "word" || len(m.Words) == 0 {
+				continue
+			}
+			part := strings.ToLower(m.Part)
+			if part == "" {
+				part = "body"
+			}
+			var attr string
+			switch part {
+			case "body", "":
+				attr = "body"
+			case "header", "response_header":
+				attr = "header"
+			case "title":
+				attr = "title"
+			default:
+				continue
+			}
+			for _, w := range m.Words {
+				w = strings.TrimSpace(w)
+				if len(w) < 4 || len(w) > 60 || strings.ContainsAny(w, "\"'{}<>\\") {
+					continue // 太短/太长/含特殊字符的词不适合做指纹
+				}
+				r := attr + "=\"" + w + "\""
+				if !seen[r] {
+					seen[r] = true
+					rules = append(rules, r)
+				}
+				break // 每个matcher取一个最强词
+			}
+			if len(rules) >= 3 {
+				break
+			}
+		}
+	}
+	if len(rules) == 0 {
+		return supFinger{}, false
+	}
+	return supFinger{Name: "poc-" + product, Rules: rules}, true
+}
+
+// autoGenFingers 全量: 未映射POC→生成补充指纹+同名映射(幂等: 同名键映射merge)
+func autoGenFingers() (generated, mapped int) {
+	mappedSet := mappedTemplateSet()
+	rows, err := db.Query(`SELECT template_id, tags, content FROM pocs
+		WHERE template_id <> '' AND (poc_type IS NULL OR poc_type NOT LIKE '%workflow%')`)
+	if err != nil {
+		return 0, 0
+	}
+	defer rows.Close()
+	byFinger := map[string][]string{}
+	for rows.Next() {
+		var tid, tags, body string
+		if rows.Scan(&tid, &tags, &body) != nil || mappedSet[tid] {
+			continue
+		}
+		sf, ok := genFingerFromPoc(tid, tags, body)
+		if !ok {
+			continue
+		}
+		byFinger[sf.Name] = append(byFinger[sf.Name], tid)
+	}
+	rows.Close()
+	generated = len(byFinger)
+	for f, pocs := range byFinger {
+		if err := mergeMappingPocs(f, "root", pocs); err == nil {
+			mapped++
+		}
+	}
+	return generated, mapped
+}
+
+// buildFingerYaml 生成节点磁盘补充finger.yaml(v76h): EHole扩容2.9万规则 + poc-*生成指纹
+// 引擎parseFingerDB机制: 磁盘config/finger.yaml与内嵌自动合并 → 节点指纹库5300→2.4万
+func buildFingerYaml() ([]byte, error) {
+	out := map[string][]string{}
+	// 1) EHole全量(转译产物直出, 节点指纹库扩容主力)
+	var ehole map[string][]string
+	if err := yaml.Unmarshal(embedEholeFingerYaml, &ehole); err == nil {
+		for k, v := range ehole {
+			if !strings.ContainsAny(k, "\x00") {
+				out[k] = v
+			}
+		}
+	}
+	// 2) poc-*生成指纹(与映射同名成对)
+	rows, err := db.Query(`SELECT p.template_id, p.tags, p.content FROM pocs p
+		JOIN poc_mappings m ON m.finger LIKE 'poc-%' AND (',' || m.pocs || ',') LIKE ('%,' || p.template_id || ',%')
+		WHERE p.template_id <> ''`)
+	if err == nil {
+		collected := map[string][]string{}
+		for rows.Next() {
+			var tid, tags, body string
+			if rows.Scan(&tid, &tags, &body) != nil {
+				continue
+			}
+			if sf, ok := genFingerFromPoc(tid, tags, body); ok {
+				collected[sf.Name] = append(collected[sf.Name], sf.Rules...)
+			}
+		}
+		rows.Close()
+		for k, v := range collected {
+			if len(v) > 3 {
+				v = v[:3]
+			}
+			out[k] = splitList(joinList(v))
+		}
+	}
+	if len(out) == 0 {
+		return nil, nil
+	}
+	return yaml.Marshal(out)
 }
 
 // autoMapSingle 单模板即时挂指纹(手动上传路径): 返回挂上的指纹列表
