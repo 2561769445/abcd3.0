@@ -1073,6 +1073,7 @@ func handleGetSettings(c *gin.Context) {
 		"github_token": getSetting("github_token"),
 		"master_url":   getSetting("master_url"),
 		"poc_auto_deploy": getSetting("poc_auto_deploy"),
+		"poc_auto_general": getSetting("poc_auto_general"),
 	})
 }
 
@@ -1114,6 +1115,7 @@ func handlePutSettings(c *gin.Context) {
 		GithubToken    string `json:"github_token"`
 		MasterURL      string `json:"master_url"`
 		PocAutoDeploy  string `json:"poc_auto_deploy"`
+		PocAutoGeneral string `json:"poc_auto_general"`
 	}
 	if err := c.BindJSON(&req); err != nil {
 		c.JSON(400, gin.H{"error": "参数错误"})
@@ -1124,7 +1126,7 @@ func handlePutSettings(c *gin.Context) {
 	putSetting("hunter_key", req.HunterKey)
 	putSetting("fofa_key", req.FofaKey)
 	putSetting("quake_key", req.QuakeKey)
-	if req.GithubProxy != "" || req.GithubToken != "" || req.MasterURL != "" || req.PocAutoDeploy != "" {
+	if req.GithubProxy != "" || req.GithubToken != "" || req.MasterURL != "" || req.PocAutoDeploy != "" || req.PocAutoGeneral != "" {
 		if req.GithubProxy != "" {
 			putSetting("github_proxy", req.GithubProxy)
 		}
@@ -1136,6 +1138,9 @@ func handlePutSettings(c *gin.Context) {
 		}
 		if req.PocAutoDeploy != "" {
 			putSetting("poc_auto_deploy", req.PocAutoDeploy)
+		}
+		if req.PocAutoGeneral != "" {
+			putSetting("poc_auto_general", req.PocAutoGeneral)
 		}
 	}
 	syncAPIConfigRedis()

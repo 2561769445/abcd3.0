@@ -1459,6 +1459,28 @@ func autoMapPocs() (scanned, mapped, touched int) {
 			touched++
 		}
 	}
+	// 兜底(v76g): 指纹库无该产品的critical/high POC挂General-Poc-AutoHigh通用组
+	// 引擎机制: General-Poc-*不看指纹, 所有Web目标都跑 → 漏报归零(代价=每目标多几百模板)
+	if getSetting("poc_auto_general") != "0" {
+		mset2 := mappedTemplateSet()
+		var genPocs []string
+		rows2, _ := db.Query(`SELECT template_id, severity FROM pocs
+			WHERE template_id <> '' AND severity IN ('critical','high')
+			AND (poc_type IS NULL OR poc_type NOT LIKE '%workflow%')`)
+		if rows2 != nil {
+			for rows2.Next() {
+				var tid string
+				var sev string
+				if rows2.Scan(&tid, &sev) == nil && !mset2[tid] {
+					genPocs = append(genPocs, tid)
+				}
+			}
+			rows2.Close()
+		}
+		if len(genPocs) > 0 {
+			_ = mergeMappingPocs("General-Poc-AutoHigh", "root", genPocs)
+		}
+	}
 	return scanned, mapped, touched
 }
 
