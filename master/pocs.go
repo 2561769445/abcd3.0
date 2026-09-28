@@ -1735,7 +1735,7 @@ func scheduleAutoDeploy() {
 			}
 		}
 		nodeRows.Close()
-		cmd := fmt.Sprintf(`mkdir -p /opt/config/pocs && curl -fsSL --connect-timeout 20 %s -o /tmp/abcd_pocs.tar.gz && tar -xzf /tmp/abcd_pocs.tar.gz -C /opt/config/pocs && if [ -f /opt/config/pocs/._abcd_workflow_.yaml ]; then mv -f /opt/config/pocs/._abcd_workflow_.yaml /opt/config/workflow.yaml; fi; rm -f /tmp/abcd_pocs.tar.gz && echo POC-DEPLOY-OK $(find /opt/config/pocs -name '*.yaml' | wc -l)`, dlURL)
+		cmd := fmt.Sprintf(`mkdir -p /opt/config/pocs && curl -fsSL --connect-timeout 20 %s -o /tmp/abcd_pocs.tar.gz && tar -xzf /tmp/abcd_pocs.tar.gz -C /opt/config/pocs && if [ -f /opt/config/pocs/._abcd_workflow_.yaml ]; then mv -f /opt/config/pocs/._abcd_workflow_.yaml /opt/config/workflow.yaml; fi; if [ -f /opt/config/pocs/._abcd_finger_.yaml ]; then mv -f /opt/config/pocs/._abcd_finger_.yaml /opt/config/finger.yaml; fi; rm -f /tmp/abcd_pocs.tar.gz && echo POC-DEPLOY-OK $(find /opt/config/pocs -name '*.yaml' | wc -l)`, dlURL)
 		ctx := context.Background()
 		for _, nid := range nodeIDs {
 			execID := "e" + time.Now().Format("20060102150405") + randSuffix()
