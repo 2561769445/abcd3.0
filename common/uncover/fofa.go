@@ -231,9 +231,6 @@ func SearchFOFACore(keyword string, pageSize int) []string {
 		if title != "" {
 			show += " [" + title + "]"
 		}
-		if icp != "" {
-			icp += " [" + icp + "]"
-		}
 		if isCDN {
 			show += " [CDN]"
 		}
@@ -256,7 +253,7 @@ func SearchFOFACore(keyword string, pageSize int) []string {
 				URI:           host,
 				City:          "",
 				Show:          show,
-				AdditionalMsg: "",
+				AdditionalMsg: icp, // v77: ICP备案单位进资产台账(修历史笔误——icp自拼从未传出)
 			})
 		}
 

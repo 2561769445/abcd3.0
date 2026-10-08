@@ -19,6 +19,7 @@ import (
 // resultBuf 内存攒批缓冲, 定时/定量批量写PG
 type assetInsert struct {
 	taskID, nodeID, assetType, ip, port, protocol, uri, domain, title, statusCode, finger, extra string
+	company string // v77: 测绘引擎ICP单位归属(信封am字段)
 }
 
 type vulnInsert struct {
@@ -135,6 +136,7 @@ func handleResult(payload string) {
 			title: msg.Web.Title, statusCode: msg.Web.Status,
 			finger: strings.Join(msg.Finger, ","),
 			extra: string(env.Msg),
+			company: msg.AdditionalMsg, // v77: Hunter/Fofa/Quake的ICP单位(am字段)
 		}
 	}
 }
@@ -306,17 +308,17 @@ func insertAssets(rows []assetInsert) error {
 	}
 	defer tx.Rollback()
 	stmt, err := tx.Prepare(`INSERT INTO assets
-		(task_id,node_id,asset_type,ip,port,protocol,uri,domain,title,status_code,finger,extra,last_seen)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,now())
+		(task_id,node_id,asset_type,ip,port,protocol,uri,domain,title,status_code,finger,extra,company,last_seen)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,now())
 		ON CONFLICT (task_id,asset_type,ip,port,uri,finger)
-		DO UPDATE SET last_seen=now(), title=EXCLUDED.title`)
+		DO UPDATE SET last_seen=now(), title=EXCLUDED.title, company=COALESCE(NULLIF(EXCLUDED.company,''),assets.company)`)
 	if err != nil {
 		return err
 	}
 	defer stmt.Close()
 	for _, r := range rows {
 		if _, err := stmt.Exec(r.taskID, r.nodeID, r.assetType, r.ip, r.port, r.protocol,
-			r.uri, r.domain, r.title, r.statusCode, r.finger, r.extra); err != nil {
+			r.uri, r.domain, r.title, r.statusCode, r.finger, r.extra, r.company); err != nil {
 			return err
 		}
 	}

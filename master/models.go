@@ -158,6 +158,9 @@ func migrate() error {
 		)`,
 		// 索引统一在全部建表之后
 		`CREATE INDEX IF NOT EXISTS idx_assets_ip ON assets(ip)`,
+		// v77: 资产单位归属列(测绘引擎ICP, Hunter查到即写, 查不到留空)
+		`ALTER TABLE assets ADD COLUMN IF NOT EXISTS company TEXT DEFAULT ''`,
+		`CREATE INDEX IF NOT EXISTS idx_assets_company ON assets(company)`,
 		`CREATE INDEX IF NOT EXISTS idx_assets_finger ON assets(finger)`,
 		// 任务筛选高频查询(task_id+asset_type WHERE / task_id计数), 50万+行免全表扫
 		`CREATE INDEX IF NOT EXISTS idx_assets_task_type ON assets(task_id, asset_type)`,
@@ -267,6 +270,7 @@ type AssetRow struct {
 	Finger     string         `json:"finger"`
 	Tag        string         `json:"tag"`
 	Remark     string         `json:"remark"`
+	Company    string         `json:"company"` // v77: 单位归属(测绘ICP)
 	FirstSeen  time.Time      `json:"first_seen"`
 	LastSeen   time.Time      `json:"last_seen"`
 }
