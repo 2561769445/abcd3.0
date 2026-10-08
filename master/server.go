@@ -103,6 +103,7 @@ func Run() {
 		api.GET("/assets", handleListAssets)
 		api.GET("/credentials", handleListCreds)
 		api.PATCH("/assets/:id", handlePatchAsset)
+		api.POST("/assets/company-backfill", handleCompanyBackfill) // v78: Hunter ICP单位一键回填
 
 		api.GET("/vulns", handleListVulns)
 		api.GET("/vulns/:id", handleGetVuln)
@@ -806,6 +807,24 @@ func cleanupQueueByID(c *gin.Context, qkey, taskID string) {
 func handleDeleteTask(c *gin.Context) {
 	id := c.Param("id")
 	cleanupTask(c, id) // v57: 先全量清理再删行
+	// v77: 级联删除该任务的资产/漏洞/凭据台账数据 — 删任务=数据同步消失, 不留孤儿行
+	tx, err := db.Begin()
+	if err == nil {
+		defer tx.Rollback()
+		if _, err = tx.Exec(`DELETE FROM assets WHERE task_id=$1`, id); err == nil {
+			if _, err = tx.Exec(`DELETE FROM vulns WHERE task_id=$1`, id); err == nil {
+				_, err = tx.Exec(`DELETE FROM credentials WHERE task_id=$1`, id)
+			}
+		}
+		if err == nil {
+			err = tx.Commit()
+		}
+	}
+	if err != nil {
+		gologger.Error().Msgf("删除任务级联数据失败 %s: %v", id, err)
+		c.JSON(500, gin.H{"error": "级联删除失败: " + err.Error()})
+		return
+	}
 	if _, err := db.Exec(`DELETE FROM tasks WHERE id=$1`, id); err != nil {
 		gologger.Error().Msgf("删除任务落库失败 %s: %v", id, err)
 		c.JSON(500, gin.H{"error": "删除落库失败: " + err.Error()})
@@ -1172,7 +1191,7 @@ func handleListAssets(c *gin.Context) {
 	}
 	var total int
 	_ = db.QueryRow(`SELECT count(*) FROM assets `+where, args...).Scan(&total)
-	rows, err := db.Query(`SELECT id,task_id,node_id,asset_type,ip,port,protocol,uri,domain,title,status_code,finger,tag,remark,first_seen,last_seen
+	rows, err := db.Query(`SELECT id,task_id,node_id,asset_type,ip,port,protocol,uri,domain,title,status_code,finger,tag,remark,first_seen,last_seen,COALESCE(company,'')
 		FROM assets `+where+` ORDER BY last_seen DESC LIMIT `+itoa(ps)+` OFFSET `+itoa((page-1)*ps), args...)
 	if err != nil {
 		c.JSON(500, gin.H{"error": err.Error()})
@@ -1183,7 +1202,7 @@ func handleListAssets(c *gin.Context) {
 	for rows.Next() {
 		var a AssetRow
 		if err := rows.Scan(&a.ID, &a.TaskID, &a.NodeID, &a.AssetType, &a.IP, &a.Port, &a.Protocol,
-			&a.URI, &a.Domain, &a.Title, &a.StatusCode, &a.Finger, &a.Tag, &a.Remark, &a.FirstSeen, &a.LastSeen); err == nil {
+			&a.URI, &a.Domain, &a.Title, &a.StatusCode, &a.Finger, &a.Tag, &a.Remark, &a.FirstSeen, &a.LastSeen, &a.Company); err == nil {
 			out = append(out, a)
 		}
 	}
@@ -1266,6 +1285,11 @@ func buildAssetFilter(c *gin.Context) (string, []interface{}) {
 	}
 	if v := c.Query("domain"); v != "" {
 		add("domain", "LIKE", "%"+v+"%")
+	}
+	if v := c.Query("company"); v != "" { // v78: 单位归属筛选
+		conds = append(conds, "COALESCE(company,'') ILIKE $"+itoa(n))
+		args = append(args, "%"+v+"%")
+		n++
 	}
 	if v := c.Query("task_id"); v != "" {
 		add("task_id", "=", v)

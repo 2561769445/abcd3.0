@@ -10,7 +10,9 @@
         <el-option v-for="t in types" :key="t" :value="t" :label="typeText(t)" />
       </el-select>
       <el-input v-model="q.finger" placeholder="指纹包含" clearable style="width:150px" @keyup.enter="load" />
+      <el-input v-model="q.company" placeholder="单位归属包含" clearable style="width:160px" @keyup.enter="load" />
       <el-button type="primary" @click="goLoad">查询</el-button>
+      <el-button type="warning" plain :loading="backfilling" @click="doCompanyBackfill" title="对单位为空的资产域名调Hunter ICP备案库反查单位, 每次最多150个域名(约150积分), 可重复点击直到补完">🏢 回填单位</el-button>
       <el-button type="success" plain :loading="exporting" @click="doExport">📥 导出Excel</el-button>
       <el-button plain :loading="exporting" @click="doExport('csv')">📥 导出CSV</el-button>
       <span class="count-tip">共 {{ total }} 条{{ q.task_ids ? '(已按任务过滤,导出同任务)' : '' }}</span>
@@ -29,6 +31,9 @@
           </template>
         </el-table-column>
         <el-table-column prop="title" label="标题" min-width="150" show-overflow-tooltip />
+        <el-table-column prop="company" label="单位归属" min-width="140" show-overflow-tooltip>
+          <template #default="{row}">{{ row.company || '—' }}</template>
+        </el-table-column>
         <el-table-column prop="status_code" label="状态码" width="75" />
         <el-table-column label="指纹" min-width="140">
           <template #default="{row}">
@@ -58,7 +63,7 @@ import { api, fmtTime } from '../api'
 const rows = ref([]), total = ref(0), page = ref(1), ps = ref(50)
 const tasks = ref([])
 const tableH = window.innerHeight - 220
-const q = reactive({ search: '', type: '', finger: '', task_ids: '' })
+const q = reactive({ search: '', type: '', finger: '', task_ids: '', company: '' })
 // 多节点子任务聚合: "象山 [vps96]"等4条 → 一个"象山 (4节点并行)"选项, 值=逗号拼接子任务ID
 const taskOptions = computed(() => {
   const map = new Map()
@@ -76,6 +81,17 @@ const types = ['IPAlive', 'PortScan', 'Nmap', 'Web', 'Finger', 'DNS-SubFinder', 
 const typeText = t => ({ IPAlive: '存活主机', PortScan: '开放端口', Nmap: '服务识别', Web: 'Web服务', Finger: '指纹', 'DNS-SubFinder': '子域名', RealIP: '真实IP' }[t] || t)
 const fingerList = f => (f || '').split(',').filter(x => x)
 const exporting = ref(false)
+// v78: Hunter ICP单位一键回填(每次最多150域名, 可重复点击)
+const backfilling = ref(false)
+async function doCompanyBackfill() {
+  try { await ElMessageBox.confirm('将对单位为空的资产域名调用Hunter ICP备案库反查(每次最多150个域名, 约150积分), 确定继续?', '回填单位归属', { type: 'warning' }) } catch { return }
+  backfilling.value = true
+  try {
+    const r = await api.post('/assets/company-backfill', {}, { timeout: 600000 })
+    ElMessage.success(r.note || `反查${r.queried}个域名, 补录${r.filled}条`)
+    load()
+  } catch (e) { ElMessage.error('回填失败: ' + (e?.response?.data?.error || e.message)) } finally { backfilling.value = false }
+}
 async function doExport(format = 'xlsx') {
   exporting.value = true
   try {

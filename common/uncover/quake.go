@@ -251,7 +251,7 @@ func searchQuakeCore(keyword string, pageSize int, retried int) []string {
 					URI:           "",
 					City:          "",
 					Show:          t,
-					AdditionalMsg: "",
+					AdditionalMsg: d.Org, // v77: Quake的org单位归属进台账
 				})
 				// gologger.Silent().Msgf("[Quake] %s", t)
 				results = append(results, t)
@@ -284,7 +284,7 @@ func searchQuakeCore(keyword string, pageSize int, retried int) []string {
 						URI:           "",
 						City:          "",
 						Show:          u,
-						AdditionalMsg: "",
+						AdditionalMsg: d.Org, // v77: Quake的org单位归属进台账
 					})
 				}
 			} else {
