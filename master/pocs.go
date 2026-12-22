@@ -140,13 +140,14 @@ func sanitizePocName(name string) string {
 // ---------- 入库(三层去重) ----------
 
 // upsertPoc 统一入库口。返回 added/updated/skipped/invalid。
+// upsertMu 串行化POC入库(压测F4: 并发batch同键竞态2模板落5行; 入库低频, 全函数互斥无损性能)
+var upsertMu sync.Mutex
+
 func upsertPoc(name, content, source string) (string, error) {
+	upsertMu.Lock()
+	defer upsertMu.Unlock()
 	if strings.TrimSpace(content) == "" {
 		return "invalid", fmt.Errorf("empty content")
-	}
-	// v79.2 并发防重: 同template_id并发batch上传竞态(压测F4: 2模板落5行), 按内容md5取advisory锁串行化同键写入
-	if lk := pocMD5(content); lk != "" {
-		db.Exec(`SELECT pg_advisory_xact_lock(hashtext($1))`, lk)
 	}
 	name = sanitizePocName(name)
 	meta := parsePocMeta(content)

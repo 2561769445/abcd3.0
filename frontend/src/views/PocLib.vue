@@ -138,7 +138,7 @@
           <el-button type="primary" @click="loadMappings">查询</el-button>
           <el-button type="success" plain @click="mapDlg = true">添加映射</el-button>
           <el-button plain @click="builtinDlg = true">内置映射参考</el-button>
-          <span class="count-tip">共 {{ mappings.length }} 条自定义映射 · 分发时自动同步到节点 workflow.yaml</span>
+          <span class="count-tip">共 {{ mappingTotal }} 条自定义映射 · 分发时自动同步到节点 workflow.yaml</span>
         </div>
         <el-alert type="info" :closable="false" style="margin-bottom:10px">
           <b>映射机制</b>: 指纹识别命中「指纹名」→ 自动只跑该指纹挂的 POC(精准扫描, 不全量打)。
@@ -581,13 +581,17 @@ function fillTpl(kind) {
 }
 
 // ---- Tab4 指纹映射 ----
-const mappings = ref([]), mq = ref('')
+const mappings = ref([]), mq = ref(''), mappingTotal = ref(0)
 const mapDlg = ref(false), builtinDlg = ref(false), builtinQ = ref(''), builtinRows = ref([])
 const mapForm = reactive({ id: 0, finger: '', types: ['root'], pocs: [], remark: '' })
 const pocOptions = ref([]), pocSearching = ref(false)
 
 async function loadMappings() {
-  try { mappings.value = (await api.get('/poc_mappings', { params: { search: mq.value } })) || [] } catch { mappings.value = [] }
+  try {
+    const r = await api.get('/poc_mappings', { params: { search: mq.value, page: 1, page_size: 200 } })
+    mappings.value = r?.rows || []
+    mappingTotal.value = r?.total || 0
+  } catch { mappings.value = []; mappingTotal.value = 0 }
 }
 function editMap(row) {
   Object.assign(mapForm, { id: row.id, finger: row.finger, types: row.types.split(','), pocs: row.pocs.split(','), remark: row.remark })
