@@ -101,6 +101,11 @@ echo "   JWT密钥:    $ABCD_JWT_SECRET"
 echo "   纳管密钥:   $ABCD_INSTALL_KEY"
 echo "   --------------------------------------------------"
 
+# 启停脚本放/root/(root登录默认目录, bash /root/start-abcd.sh 即可)
+cp "$SRC_DIR/start-abcd.sh" /root/start-abcd.sh && chmod +x /root/start-abcd.sh
+cp "$SRC_DIR/stop-abcd.sh" /root/stop-abcd.sh && chmod +x /root/stop-abcd.sh
+echo "   启停脚本: bash /root/start-abcd.sh  |  bash /root/stop-abcd.sh"
+
 echo "== [7/7] 节点接入(任意Linux机器root执行, 30秒上线):"
 echo "   curl -s \"http://$PUBLIC_IP:6379/install.sh?k=$ABCD_INSTALL_KEY\" | bash"
 echo ""
