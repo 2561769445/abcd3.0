@@ -891,3 +891,22 @@ easyreport-default-login
 nacos-default-login
 ```
 
+
+
+## v4.0 (2026-12-22) — POC漏洞库+指纹库大升级
+
+### POC库升级
+- 新增3个POC同步源: qc-poc-china(国产217模板)/wordfence-wp-cve(WordPress日更50000)/daffainfo-templates
+- 三层去重全过(dedupe removed=0), wordfence低危22646条禁用(仅保留中/高/严重)
+- 在册enabled POC: 42533条(critical 7113/high 11424/medium 17633+官方info检测型)
+- 16806条WP插件指纹映射(WP-Plugin-<slug> -> 89067模板), 指纹命中即精准调起
+- 热点CVE补仓: Django4Shell(CVE-2026-124827)/Next.js RSC Cache Desync(CVE-2026-126187)检测模板入库
+- Wiki-PoC国产1Day收割(2026-09~12): md报告转nuclei模板+指纹+映射全链路
+
+### 指纹库升级 (35936产品/47104规则, 翻倍)
+- 0x727/FingerprintHub web_fingerprint_v3.json(2026-12-22自动更新版)全量转译: +1221产品/+1702规则
+- WP插件指纹程序化生成: 16806条 body="wp-content/plugins/<slug>/" 产品级稳定特征
+- EHole原库保留(17909产品)
+
+### 版本
+- master+node版本串: 4.0.0 / abcd-node-4.0
