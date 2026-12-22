@@ -1340,7 +1340,10 @@ func advancePhase(ctx context.Context, rdb *redis.Client, id string, opts cluste
 		rdb.Del(ctx, cluster.PullDonePrefix+id, cluster.PullLivePrefix+id)
 		opts.ScanPhase = next
 		purgeNodeQueues(ctx, rdb, id) // 转段前清旧阶段描述子(旧键已空, 弹到只空转30s)
-		if pushPullDescriptor(ctx, rdb, id, "", "", opts) {
+		// v4.2.2 转段ports保真(审计P1-2): 从DB读原始ports传描述子, 防空ports致全端口静默降级Top1000
+		var origPorts string
+		_ = db.QueryRow(`SELECT ports FROM tasks WHERE id=$1`, id).Scan(&origPorts)
+		if pushPullDescriptor(ctx, rdb, id, "", origPorts, opts) {
 			db.Exec(`UPDATE tasks SET options=$2 WHERE id=$1`, id, mustJSON(opts))
 			if logMsg != "" {
 				gologger.Info().Msgf("%s: %s 工作项=%d批", logMsg, id, qlen2)
