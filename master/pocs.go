@@ -264,7 +264,22 @@ func handleListPocs(c *gin.Context) {
 	c.JSON(200, gin.H{"rows": out, "total": total, "page": page, "page_size": ps})
 }
 
+// pocStatsCache stats结果30秒缓存: 该接口含大数组ANY全表统计, 高并发直打PG会拖垮(v79.1压测实锤)
+var (
+	pocStatsMu       sync.Mutex
+	pocStatsCache    gin.H
+	pocStatsCacheAt  time.Time
+)
+
 func handlePocStats(c *gin.Context) {
+	pocStatsMu.Lock()
+	if pocStatsCache != nil && time.Since(pocStatsCacheAt) < 30*time.Second {
+		cached := pocStatsCache
+		pocStatsMu.Unlock()
+		c.JSON(200, cached)
+		return
+	}
+	pocStatsMu.Unlock()
 	out := gin.H{}
 	rows, _ := db.Query(`SELECT poc_type, count(*) FROM pocs GROUP BY poc_type`)
 	m := gin.H{}
@@ -315,6 +330,10 @@ func handlePocStats(c *gin.Context) {
 	out["mapped"] = mappedCnt
 	out["unmapped"] = total - mappedCnt - wfCnt
 	out["workflows"] = wfCnt
+	pocStatsMu.Lock()
+	pocStatsCache = out
+	pocStatsCacheAt = time.Now()
+	pocStatsMu.Unlock()
 	c.JSON(200, out)
 }
 
