@@ -804,6 +804,14 @@ AJ-Report:
 - body="ajreport.min"
 - title="AJ-Report"
 - title="大屏设计器"
+AJ-ReportBI平台存在Nashorn:
+- body="AJ-Report"
+AJ-ReportBI平台存在SQL注入漏洞:
+- body="AJ-Report"
+AJ-ReportBI平台存在testTransform:
+- body="AJ-Report"
+AJ-ReportBI平台存在逻辑缺陷漏洞:
+- body="AJ-Report"
 AJA-Video-Converter:
 - body="eParamID_SWVersion"
 - body="eparamid_swversion"
@@ -1213,6 +1221,9 @@ ATLASSIAN-Bitbucket:
 - title="Log in - Bitbucket"
 ATLASSIAN-Confluence:
 - body="Atlassian Confluence"
+ATM企源系统:
+- body="/vmain/login.jsp"
+- body="com.velcro"
 ATOP-Web-Server:
 - 'header="server: atop web server"'
 ATP100:
@@ -4879,6 +4890,9 @@ CPython:
 - 'header="server: cpython"'
 CREARO-streaming media server:
 - 'banner="Server: Crearo Rtsp Server"'
+CRMEB:
+- body="/wap/first/zsff/iconfont/iconfont.css"
+- body="CRMEB"
 CRMEB-电商系统:
 - body="CRMEB"
 - body="crmeb"
@@ -6895,6 +6909,8 @@ DAVOLINK-DVW-2300N:
 - banner="DVW-2300N"
 DAVOLINK-Router:
 - 'header="set-cookie: acookie="'
+DB-GPT-upload-跨路径文件写入:
+- icon_hash="100632689"
 DB2-FTP:
 - banner="db2 FTP server"
 DBHcms:
@@ -8013,6 +8029,8 @@ DockerUI:
 Docker_Daemon:
 - header="Content-Length:19"
 - header="text/plain"
+Docmost-img_avatar-任意文件读取:
+- title="Docmost"
 DocsGPT:
 - body="Welcome to DocsGPT"
 Doctor-Web-反病毒产品:
@@ -10724,6 +10742,8 @@ Go-Json-Rest:
 - header="go-json-rest"
 Go-Proxy:
 - 'header="Server: Go Proxy"'
+Go-fastdfs:
+- title="go-fastdfs"
 Go129行为管理系统:
 - body="<title>Go129行为管理系统"
 Go1984:
@@ -27791,6 +27811,9 @@ Tencent-TencentCOS:
 - 'header="server: tencentcos"'
 TencentWaterproofWall:
 - title="Tencent Waterproof Wall"
+Tenda:
+- body="reasy-ui"
+- title="Tenda"
 Tenda 11N Wireless Router:
 - header="Tenda 11N Wireless Router"
 Tenda 路由器:
@@ -75561,6 +75584,8 @@ zzzcms(zzzphp):
 - header="北京数字认证 TSS时间戳服务器"
 北京数字认证TSS时间戳服务器:
 - title="北京数字认证 TSS时间戳服务器"
+北京时空智友科技有限公司企业流程化管控系统存在任意文件上传漏洞:
+- body="login.jsp?login=null"
 北京格尔国信 签名验证管理系统:
 - header="北京格尔国信 签名验证管理系统"
 北京格尔国信签名验证管理系统:
@@ -75934,6 +75959,8 @@ zzzcms(zzzphp):
 - body="<title>即时通讯 系统登录 </title>"
 原创先锋后台管理系统:
 - body="https://www.bjycxf.com"
+厦门四信通信科技有限公司水利信息化平台:
+- body="/content/skin/adapters/Jquery/jquery-3.3.1.min.js"
 厦门四信通信科技有限公司设备管理平台:
 - body="/Content/images/textpwd.png"
 厦门快普:
@@ -75946,6 +75973,8 @@ zzzcms(zzzphp):
 - body="upyun"
 - body="upyun.com"
 - body="又拍云"
+友加畅捷-UploadFormImg-文件上传:
+- icon_hash="2049187099"
 友博CRM客户关系管理系统:
 - title="友博CRM客户关系管理系统"
 友数聚-CPAS审计管理系统V4:
@@ -77441,6 +77470,10 @@ zzzcms(zzzphp):
 - body="job"
 - body="就业信息网"
 - body="就业管理"
+山东聚恒网络技术有限公司聚恒中台listdata存在敏感信息泄露:
+- icon_hash="-1557056363"
+- icon_hash="-2049533275"
+- icon_hash="-737808640"
 山大鲁能 OA:
 - body="<title>山大鲁能信息科技有限公司协同办公系统"
 山石(Hillstone)-防火墙:
@@ -77801,6 +77834,8 @@ zzzcms(zzzphp):
 - title="快快游戏建站系统KKSite"
 快意通教师教学评价系统:
 - title="快意通教师教学评价系统"
+快普M6:
+- body="Resource/JavaScript/jKPM6.DateTime.js"
 快网:
 - header="Fw-Via:"
 快网CDN:
@@ -78304,6 +78339,8 @@ zzzcms(zzzphp):
 - title="新视窗CMS企业管理程序"
 新视窗新一代物业管理系统:
 - body="BPMSite/ClientSupport/OCXInstall.aspx"
+新视窗智慧物业管理系统uploadfile存在任意文件上传漏洞:
+- body="BPMSite/ClientSupport/OCXInstall.aspx"
 新软科技 极通EWEBS:
 - body="EWEBSClientsetup"
 - body="极通应用虚拟化系统"
@@ -78670,6 +78707,8 @@ zzzcms(zzzphp):
 智慧用电云平台:
 - body="SubstationWEB"
 - body="dual_ipCfg/dual_ipCfg.js"
+智慧调查系统任意文件读取:
+- body="bgImgDivLayer"
 智慧防火物联网云平台:
 - header="智慧防火物联网云平台"
 - title="智慧防火物联网云平台"
@@ -81227,6 +81266,8 @@ zzzcms(zzzphp):
 - body="pageLoad/pageLoad.js"
 能耗管理云平台:
 - body="static/KQConfig.js"
+脸爱云-getMKh-信息泄露:
+- body="View/UserReserved/UserReservedTest.aspx"
 脸爱云一脸通智慧管理平台:
 - body="View/UserReserved/UserReservedTest.aspx"
 - body="脸爱云"
@@ -81670,6 +81711,8 @@ zzzcms(zzzphp):
 西迪特-Wi-Fi-Web管理:
 - title="Wi-Fi Web管理"
 西部数码:
+- body="_PROJECT_MODEL_ID_LIGHTNING "
+- body="_PROJECT_MODEL_ID_YOSEMITE "
 - header="WT263CDN"
 西部数码CDN:
 - header="西部数码CDN"
@@ -82052,6 +82095,10 @@ zzzcms(zzzphp):
 - body="/wall/themes/meepo/assets/images/defaultbg.jpg"
 金博家教网:
 - title="金博家教网"
+金叶物联网-download-任意文件读取:
+- title="物联网大数据管理平台"
+金叶物联网大数据管理平台download存在任意文件读取漏洞:
+- title="物联网大数据管理平台"
 金合OA:
 - body="Jhsoft.Web.login"
 - body="PassWord.aspx"
@@ -82220,6 +82267,8 @@ zzzcms(zzzphp):
 - body="easSessionId"
 - body="kingdee-eas"
 - body="金蝶EAS"
+- header="Apusic"
+- header="EASSESSIONID"
 金蝶K/3 Cloud:
 - header="金蝶K/3 Cloud"
 金蝶K/3Cloud:
@@ -82801,6 +82850,10 @@ zzzcms(zzzphp):
 - body="tiptop"
 - body="鼎捷"
 - body="鼎捷T100"
+鼎游票务系统CheckPicShow存在任意文件读取漏洞:
+- body="/book/showgoodsIndex.action"
+鼎游票务系统saleVersionUpdate.jsp存在任意文件读取漏洞:
+- body="/book/showgoodsIndex.action"
 齐博-CMS:
 - body="<!--下面是钩子插件,做风格的时候尽量加上,方便扩展  -->"
 齐博CMS(QiboCMS):
