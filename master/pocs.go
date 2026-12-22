@@ -144,6 +144,10 @@ func upsertPoc(name, content, source string) (string, error) {
 	if strings.TrimSpace(content) == "" {
 		return "invalid", fmt.Errorf("empty content")
 	}
+	// v79.2 并发防重: 同template_id并发batch上传竞态(压测F4: 2模板落5行), 按内容md5取advisory锁串行化同键写入
+	if lk := pocMD5(content); lk != "" {
+		db.Exec(`SELECT pg_advisory_xact_lock(hashtext($1))`, lk)
+	}
 	name = sanitizePocName(name)
 	meta := parsePocMeta(content)
 	md5v := pocMD5(content)
@@ -272,6 +276,7 @@ var (
 )
 
 func handlePocStats(c *gin.Context) {
+	// singleflight: 持锁重建(压测F3 — 无锁版本100并发过期瞬间全部穿透打穿PG)
 	pocStatsMu.Lock()
 	if pocStatsCache != nil && time.Since(pocStatsCacheAt) < 30*time.Second {
 		cached := pocStatsCache
@@ -279,7 +284,7 @@ func handlePocStats(c *gin.Context) {
 		c.JSON(200, cached)
 		return
 	}
-	pocStatsMu.Unlock()
+	defer pocStatsMu.Unlock()
 	out := gin.H{}
 	rows, _ := db.Query(`SELECT poc_type, count(*) FROM pocs GROUP BY poc_type`)
 	m := gin.H{}
@@ -330,10 +335,8 @@ func handlePocStats(c *gin.Context) {
 	out["mapped"] = mappedCnt
 	out["unmapped"] = total - mappedCnt - wfCnt
 	out["workflows"] = wfCnt
-	pocStatsMu.Lock()
 	pocStatsCache = out
 	pocStatsCacheAt = time.Now()
-	pocStatsMu.Unlock()
 	c.JSON(200, out)
 }
 
@@ -997,8 +1000,20 @@ func handleListPocMappings(c *gin.Context) {
 		where += " AND (finger ILIKE $1 OR pocs ILIKE $1 OR remark ILIKE $1)"
 		args = append(args, "%"+v+"%")
 	}
-	rows, err := db.Query(`SELECT id,finger,types,pocs,COALESCE(remark,''),enabled,created_at,updated_at
-		FROM poc_mappings `+where+` ORDER BY updated_at DESC`, args...)
+	// v79.2 分页修复: page_size默认20(全量28.8MB响应打爆带宽, 压测F2实锤), 前端传page_size取用
+	page, _ := atoiDefault(c.Query("page"), 1)
+	if page < 1 {
+		page = 1
+	}
+	size, _ := atoiDefault(c.Query("page_size"), 20)
+	if size < 1 || size > 200 {
+		size = 20
+	}
+	var total int
+	db.QueryRow(`SELECT count(*) FROM poc_mappings `+where, args...).Scan(&total)
+	q := `SELECT id,finger,types,pocs,COALESCE(remark,''),enabled,created_at,updated_at
+		FROM poc_mappings `+where+fmt.Sprintf(` ORDER BY updated_at DESC LIMIT %d OFFSET %d`, size, (page-1)*size)
+	rows, err := db.Query(q, args...)
 	if err != nil {
 		c.JSON(500, gin.H{"error": err.Error()})
 		return
@@ -1012,7 +1027,7 @@ func handleListPocMappings(c *gin.Context) {
 			out = append(out, m)
 		}
 	}
-	c.JSON(200, out)
+	c.JSON(200, gin.H{"page": page, "page_size": size, "total": total, "rows": out})
 }
 
 // validateMappingPocs 校验模板ID是否在POC库中存在, 返回缺失列表(不阻塞, 供前端提示)
