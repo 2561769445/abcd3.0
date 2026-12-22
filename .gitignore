@@ -34,3 +34,4 @@ deploy/conv_ehole.py
 deploy/bigtest*.bin
 abcd_linux
 master/config/ehole_finger.yaml.*.bak
+abcd_linux*

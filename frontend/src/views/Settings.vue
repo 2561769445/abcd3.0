@@ -53,6 +53,45 @@
         </el-form-item>
         <div v-if="keyResult" class="mono" style="font-size:12px;color:#67e8f9;margin:-6px 0 8px">{{ keyResult }}</div>
       </el-form>
+      <h3 style="color:#00d4aa;font-size:15px;margin:28px 0 6px">🤖 AI智能更新(大模型自动收集POC)</h3>
+      <p style="color:var(--muted);font-size:12px;margin-bottom:16px">
+        配置任意 OpenAI 兼容大模型接口, 由 AI 自动分析 POC 库覆盖缺口并收集新漏洞 POC 入库分发。保存后即生效; 点「AI智能更新」立即跑一轮, 进度与日志实时展示。
+      </p>
+      <el-form label-width="110px">
+        <el-form-item label="API地址">
+          <el-input v-model="aiForm.ai_api_url" placeholder="https://open.bigmodel.cn/api/paas/v4 或其他OpenAI兼容地址" clearable />
+        </el-form-item>
+        <el-form-item label="API Key">
+          <el-input v-model="aiForm.ai_api_key" type="password" show-password placeholder="大模型平台申请的 API Key" clearable />
+        </el-form-item>
+        <el-form-item label="模型名">
+          <el-input v-model="aiForm.ai_model" placeholder="glm-4.7-flash" clearable style="max-width:340px" />
+        </el-form-item>
+        <el-form-item label="更新间隔(小时)">
+          <div style="display:flex;align-items:center;gap:8px;width:100%">
+            <el-input-number v-model="aiHours" :min="0" :max="8760" :step="1" controls-position="right" style="width:140px" />
+            <span style="color:var(--muted);font-size:12px">设为0关闭自动更新;大于0则每N小时自动AI收集一次</span>
+          </div>
+        </el-form-item>
+        <el-form-item label="立即更新">
+          <el-button type="success" class="glow-btn" :loading="aiStarting" :disabled="aiRunning" @click="startAI">
+            {{ aiRunning ? 'AI更新运行中…' : '🤖 AI智能更新' }}
+          </el-button>
+          <el-button :loading="aiTesting" @click="testAI">测试连通</el-button>
+        </el-form-item>
+      </el-form>
+      <div v-if="aiRunning || aiProgress > 0" style="display:flex;align-items:center;gap:12px;margin:2px 0 10px">
+        <el-progress :percentage="aiProgress" :stroke-width="14" striped :striped-flow="aiRunning" style="flex:1" />
+        <span class="mono" style="color:#00d4aa;min-width:110px;text-align:right">{{ aiStep || '等待中' }}</span>
+      </div>
+      <div ref="logBox" class="mono" style="background:#0b0f14;border:1px solid var(--line);border-radius:6px;height:200px;overflow-y:auto;padding:10px;color:#7ee787;line-height:1.6">
+        <div v-if="!aiLog.length" style="color:#4b5f7a">日志区 — 启动AI智能更新后实时输出…</div>
+        <div v-for="(l, i) in aiLog" :key="i" style="white-space:pre-wrap;word-break:break-all">{{ l }}</div>
+      </div>
+      <div v-if="lastReport" style="margin-top:14px">
+        <h4 style="color:#00d4aa;font-size:13px;margin:0 0 8px">📄 最近一次AI更新报告</h4>
+        <pre class="mono" style="background:var(--bg-input);border:1px solid var(--line);border-radius:6px;padding:12px;margin:0;max-height:320px;overflow-y:auto;white-space:pre-wrap;word-break:break-all;color:#cbd5e1">{{ lastReport }}</pre>
+      </div>
       <h3 style="color:#00d4aa;font-size:15px;margin:28px 0 6px">🔑 修改登录密码</h3>
       <p style="color:var(--muted);font-size:12px;margin-bottom:16px">改完立即生效且持久化(重启不丢), 无需改配置文件。</p>
       <el-form label-width="90px" style="max-width:420px">
@@ -70,12 +109,22 @@
   </div>
 </template>
 <script setup>
-import { ref, reactive, onMounted } from 'vue'
+import { ref, reactive, onMounted, onUnmounted, watch, nextTick } from 'vue'
 import { ElMessage } from 'element-plus'
 import { api } from '../api'
 const wh = ref(''), saving = ref(false), testing = ref(false)
 const form = reactive({ hunter_key: '', fofa_key: '', quake_key: '', poc_auto_deploy: true, poc_auto_general: false, github_proxy: '', master_url: '' })
-onMounted(async () => {
+
+// ── AI智能更新 ────────────────────────────────────────────────
+const aiForm = reactive({ ai_api_url: '', ai_api_key: '', ai_model: '' })
+const aiHours = ref(0)
+const aiTesting = ref(false), aiStarting = ref(false)
+const aiRunning = ref(false), aiStep = ref(''), aiProgress = ref(0)
+const aiLog = ref([]), lastReport = ref('')
+const logBox = ref(null)
+let aiTimer = null
+
+async function loadSettings() {
   try {
     const r = await api.get('/settings')
     wh.value = r.webhook_url || ''
@@ -86,15 +135,124 @@ onMounted(async () => {
     form.poc_auto_general = r.poc_auto_general === '1'
     form.github_proxy = r.github_proxy || ''
     form.master_url = r.master_url || ''
+    aiForm.ai_api_url = r.ai_api_url || ''
+    aiForm.ai_api_key = r.ai_api_key || ''
+    aiForm.ai_model = r.ai_model || ''
+    aiHours.value = parseInt(r.ai_update_hours) || 0
   } catch {}
-})
+}
+onMounted(() => { loadSettings(); pollAI(false) })
+onUnmounted(stopPoll)
+
 async function save() {
   saving.value = true
   try {
-    await api.put('/settings', { webhook_url: wh.value.trim(), ...form, poc_auto_deploy: form.poc_auto_deploy ? '1' : '0', poc_auto_general: form.poc_auto_general ? '1' : '0' })
+    await api.put('/settings', {
+      webhook_url: wh.value.trim(),
+      ...form,
+      poc_auto_deploy: form.poc_auto_deploy ? '1' : '0',
+      poc_auto_general: form.poc_auto_general ? '1' : '0',
+      ai_api_url: aiForm.ai_api_url.trim(),
+      ai_api_key: aiForm.ai_api_key.trim(),
+      ai_model: aiForm.ai_model.trim(),
+      ai_update_hours: String(aiHours.value == null ? 0 : aiHours.value)
+    })
     ElMessage.success('已保存, 全节点即配即用')
   } catch { ElMessage.error('保存失败') } finally { saving.value = false }
 }
+
+// ── AI智能更新: 测试连通 / 启动 / 轮询 ────────────────────────
+async function testAI() {
+  aiTesting.value = true
+  try {
+    await save()
+    const r = await api.post('/ai-update/test', {}, { timeout: 30000 })
+    if (r && r.ok) ElMessage.success('连通正常: ' + (r.reply || 'OK'))
+    else ElMessage.error((r && r.error) || '测试失败, 请检查API地址/Key/模型名')
+  } catch (e) {
+    ElMessage.error(e?.response?.data?.error || '测试失败, 请检查API地址/Key/模型名')
+  } finally { aiTesting.value = false }
+}
+
+async function startAI() {
+  aiStarting.value = true
+  try {
+    await save()
+    const r = await api.post('/ai-update/start')
+    if (r && r.ok) {
+      aiRunning.value = true
+      aiStep.value = '启动中'
+      aiProgress.value = 0
+      aiLog.value = []
+      lastReport.value = ''
+      stopPoll()
+      aiTimer = setInterval(() => pollAI(true), 3000)
+      pollAI(true)
+      ElMessage.success('AI智能更新已启动')
+    } else {
+      ElMessage.error((r && r.error) || '启动失败')
+    }
+  } catch (e) {
+    ElMessage.error(e?.response?.data?.error || '启动失败')
+  } finally { aiStarting.value = false }
+}
+
+function stopPoll() {
+  if (aiTimer) { clearInterval(aiTimer); aiTimer = null }
+}
+
+function applyProgress(r) {
+  aiRunning.value = !!r.running
+  if (r.step) aiStep.value = r.step
+  if (typeof r.progress === 'number') aiProgress.value = Math.max(0, Math.min(100, Math.round(r.progress)))
+  if (Array.isArray(r.log) && r.log.length) aiLog.value = r.log
+}
+
+// isTick=true 表示由轮询定时器/启动流程调用(运行结束要收尾); false 表示页面刚打开的静默探测
+async function pollAI(isTick) {
+  let r
+  try { r = await api.get('/ai-update/progress') } catch { return }
+  if (r && r.running) {
+    applyProgress(r)
+    if (!aiTimer) aiTimer = setInterval(() => pollAI(true), 3000)
+    return
+  }
+  const wasRunning = aiRunning.value || !!isTick
+  stopPoll()
+  aiRunning.value = false
+  if (r && r.status === 'failed') { // 失败行: 明确报错, 不误报"已完成"
+    if (Array.isArray(r.log) && r.log.length) aiLog.value = r.log
+    if (wasRunning) {
+      aiStep.value = '失败'
+      ElMessage.error('AI智能更新失败: ' + ((r && r.msg) || '未知原因'))
+    }
+    return
+  }
+  if (r && r.report) {
+    const firstShow = r.report !== lastReport.value
+    lastReport.value = r.report
+    if (Array.isArray(r.log) && r.log.length) aiLog.value = r.log
+    if (wasRunning) {
+      aiProgress.value = 100
+      aiStep.value = '已完成'
+      ElMessage.success('AI智能更新已完成')
+      loadSettings()
+    } else {
+      aiProgress.value = Math.max(aiProgress.value, 100)
+      aiStep.value = aiStep.value || '上次更新已完成'
+    }
+    if (firstShow && isTick && logBox.value) logBox.value.scrollIntoView({ behavior: 'smooth', block: 'nearest' })
+  } else if (wasRunning) {
+    aiStep.value = '已结束'
+    loadSettings()
+  }
+}
+
+// 日志自动滚到底
+watch(() => aiLog.value.length, async () => {
+  await nextTick()
+  if (logBox.value) logBox.value.scrollTop = logBox.value.scrollHeight
+})
 const tk = ref(''), keyResult = ref('')
 const pw = reactive({ old: '', new1: '', new2: '' }), changing = ref(false)
 async function changePw() {

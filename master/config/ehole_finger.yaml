@@ -3082,6 +3082,9 @@ AtlassianJira:
 - title="Atlassian Jira"
 AtlassianJiraIssueCollector:
 - title="Atlassian Jira Issue Collector"
+Atlassian存在任意文件读取漏洞:
+- body="Atlassian"
+- title="Atlassian"
 Atmail:
 - body="/index.php/mail/auth/processlogin"
 - body="FixShowMail"
@@ -7405,6 +7408,8 @@ DaGaoPeng_大高朋网团购程序:
 Daffodil-CRM:
 - body="Design & Development by Daffodil Software Ltd"
 - body="Powered by Daffodil"
+Dagu:
+- title="Dagu"
 Dahan Software - Dahan System:
 - body="/jcms_files/jcms"
 - body="<a href="
@@ -7793,6 +7798,8 @@ DiY-CMS:
 - body="<title>DIY-CMS Database Error</title>"
 DiY-Page_站群系统:
 - title="DiY-Page_站群系统"
+Dialoqbase:
+- body="Dialoqbase"
 Diamond Log Management Platform:
 - title="琢蓝日志大数据管理平台"
 Dian Diagnostics - Report Single Print System:
@@ -7941,6 +7948,8 @@ Disqus:
 - body="disqus_thread"
 DistributedRegtechCollaborationPlatform:
 - title="drc自动化接入平台"
+Divi:
+- body="/wp-content/plugins/divi-plus/"
 Diyou-P2P:
 - body="/js/diyou.js"
 Django:
@@ -14191,6 +14200,8 @@ InvoicePlane:
 - body="invoiceplane"
 - body="invoiceplane.com"
 - header="ci_session"
+InvoicePlane-CVE-2026-23491-任意文件读取:
+- body="InvoicePlane"
 Inwemo:
 - header="Inwemo"
 - title="Inwemo"
@@ -14596,6 +14607,7 @@ JeecgBoot:
 - body="JeecgBoot"
 - body="jeecg-boot"
 - body="polyfill_"
+- title="JeecgBoot"
 Jekyll:
 - title="Jekyll"
 Jekyll博客:
@@ -15261,6 +15273,8 @@ Kentico-CMS:
 - header="cmspreferredculture"
 KenticoCMS:
 - title="Kentico CMS"
+Kerberos:
+- body="Kerberos Agent"
 Kerio Control:
 - body="Kerio Control"
 Kerio Embedded WebServer:
@@ -15540,6 +15554,8 @@ Kozi-ARAS:
 - title="科来网络回溯"
 KrisonAV CMS:
 - body="KrisonAV"
+Kroki:
+- title="Kroki"
 Kronos Workforce Planner:
 - header="Kronos Workforce Planner"
 KronosWebServer:
@@ -15968,6 +15984,7 @@ Landray-OA:
 - 'header="Set-Cookie: isopen=close"'
 Langflow:
 - body="<title>Langflow</title>"
+- title="Langflow"
 Lansecs internal control fort:
 - title="LanSecS内控堡垒主机"
 Lansweeper:
@@ -20085,6 +20102,8 @@ Nginx-admin:
 NginxPlus:
 - header="NginxPlus"
 - title="NginxPlus"
+NginxPulse:
+- title="NginxPulse"
 Ni CRM Lead:
 - body="<title>Ni CRM Lead</title>"
 Niagara Web Server:
@@ -20515,6 +20534,8 @@ OmWeb:
 - title="OmWeb"
 Omeeting-OM video conference:
 - title="OM视频会议"
+OmniRoute-CVE-2026-88062代码注入:
+- title="OmniRoute"
 OnMinutes-CRM:
 - body="crm"
 - title="- onminutes online crm"
@@ -27869,6 +27890,8 @@ The-enterprise-QQ:
 - body="http://wpa.b.qq.com/cgi/wpa.php"
 TheFalconWebFramework:
 - title="The Falcon Web Framework"
+TheGrid:
+- body="/wp-content/plugins/the-grid/"
 Theft Deterrent server:
 - header="Theft Deterrent server"
 TheftDeterrentserver:
@@ -28785,6 +28808,8 @@ UniBox系统:
 - body="UniBox"
 UniCMS紫光新华内容管理系统:
 - body="UniCMS紫光新华内容管理系统"
+UniFi:
+- title="UniFi OS"
 UniFi - Unauthenticated Creation Access For Users:
 - body="<title>UniFi - Unauthenticated Creation Access For Users</title>"
 UniFi-Network:
@@ -64259,6 +64284,10 @@ WowzaMediaServer:
 - title="Wowza Media Server"
 Wp-Super-Cache:
 - header="Wp-Super-Cache"
+Wp_GEOmyWP-CVE-2026-85200-本地文件包含:
+- body="/wp-content/plugins/geo-my-wp/"
+Wp_VisualComposer-CVE-2026-12227任意文件读取:
+- body="/wp-content/plugins/visualcomposer/"
 WpdCms网站管理系统:
 - body="WpdCms网站管理系统"
 WriteFreely-写作:
@@ -71095,6 +71124,7 @@ orocrm:
 osCSS:
 - title="osCSS"
 osCommerce:
+- body="osCommerce"
 - header="osCommerce"
 - title="osCommerce"
 osTicket:
@@ -71254,6 +71284,8 @@ pgAdmin-PostgreSQL管理:
 - body="pgadmin.org"
 pgadmin:
 - body="pgadmin 客户端安装包"
+pgweb:
+- body="pgweb"
 phPhotoAlbum:
 - body="<title>My Picture Album</title>"
 phabricator:

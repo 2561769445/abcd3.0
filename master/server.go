@@ -61,6 +61,7 @@ func Run() {
 	go startScheduler(ctx, rdb)
 	StartNotifyJanitor(ctx)     // 周期清理webhook防抖map, 防随漏洞数无限增长
 	StartPocSyncJanitor(ctx)    // POC源auto_sync定时拉取(v76)
+	StartAIUpdateJanitor(ctx)   // AI智能更新定时器(v79: ai_update_hours>0时每N小时自动跑一轮)
 
 	r := gin.New()
 	r.MaxMultipartMemory = 64 << 20 // 文件上传50MB(中间缓冲64MB)
@@ -137,6 +138,10 @@ func Run() {
 		api.PUT("/poc_sources/:id", handleUpdatePocSource)
 		api.DELETE("/poc_sources/:id", handleDeletePocSource)
 		api.POST("/poc_sources/:id/pull", handlePullPocSource)
+		// AI智能更新指纹和漏洞(v79)
+		api.POST("/ai-update/start", handleAIUpdateStart)
+		api.GET("/ai-update/progress", handleAIUpdateProgress)
+		api.POST("/ai-update/test", handleAIUpdateTest)
 		// 指纹→POC映射(v76b)
 		api.GET("/poc_mappings", handleListPocMappings)
 		api.POST("/poc_mappings", handleAddPocMapping)
@@ -1093,6 +1098,10 @@ func handleGetSettings(c *gin.Context) {
 		"master_url":   getSetting("master_url"),
 		"poc_auto_deploy": getSetting("poc_auto_deploy"),
 		"poc_auto_general": getSetting("poc_auto_general"),
+		"ai_api_url": getSetting("ai_api_url"),
+		"ai_api_key": getSetting("ai_api_key"),
+		"ai_model": getSetting("ai_model"),
+		"ai_update_hours": getSetting("ai_update_hours"),
 	})
 }
 
@@ -1135,6 +1144,10 @@ func handlePutSettings(c *gin.Context) {
 		MasterURL      string `json:"master_url"`
 		PocAutoDeploy  string `json:"poc_auto_deploy"`
 		PocAutoGeneral string `json:"poc_auto_general"`
+		AIApiURL       string `json:"ai_api_url"`
+		AIApiKey       string `json:"ai_api_key"`
+		AIModel        string `json:"ai_model"`
+		AIUpdateHours  string `json:"ai_update_hours"`
 	}
 	if err := c.BindJSON(&req); err != nil {
 		c.JSON(400, gin.H{"error": "参数错误"})
@@ -1145,7 +1158,8 @@ func handlePutSettings(c *gin.Context) {
 	putSetting("hunter_key", req.HunterKey)
 	putSetting("fofa_key", req.FofaKey)
 	putSetting("quake_key", req.QuakeKey)
-	if req.GithubProxy != "" || req.GithubToken != "" || req.MasterURL != "" || req.PocAutoDeploy != "" || req.PocAutoGeneral != "" {
+	if req.GithubProxy != "" || req.GithubToken != "" || req.MasterURL != "" || req.PocAutoDeploy != "" || req.PocAutoGeneral != "" ||
+		req.AIApiURL != "" || req.AIApiKey != "" || req.AIModel != "" || req.AIUpdateHours != "" {
 		if req.GithubProxy != "" {
 			putSetting("github_proxy", req.GithubProxy)
 		}
@@ -1160,6 +1174,19 @@ func handlePutSettings(c *gin.Context) {
 		}
 		if req.PocAutoGeneral != "" {
 			putSetting("poc_auto_general", req.PocAutoGeneral)
+		}
+		// AI智能更新配置(v79): 只在非空时覆盖, 旧前端不带这些字段不受影响
+		if req.AIApiURL != "" {
+			putSetting("ai_api_url", strings.TrimSuffix(req.AIApiURL, "/"))
+		}
+		if req.AIApiKey != "" {
+			putSetting("ai_api_key", req.AIApiKey)
+		}
+		if req.AIModel != "" {
+			putSetting("ai_model", req.AIModel)
+		}
+		if req.AIUpdateHours != "" {
+			putSetting("ai_update_hours", req.AIUpdateHours)
 		}
 	}
 	syncAPIConfigRedis()
