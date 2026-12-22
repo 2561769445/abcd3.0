@@ -161,6 +161,62 @@ func splitWorkItem(work string) []string {
 	return strings.Split(work, ",")
 }
 
+// segItemPrefix 段工作项前缀(master切段后灌入queue:pull:{母任务ID}公共队列, 节点领到按前缀分流)
+// v4.2.2 banned-retry注: 段执行子进程(SYN全端口段+Web探针同进程)的网络层封禁检测已接入 —
+// 端口扫描开放集登记(见engine/scan.go)+探针dial级失败计数(见engine/banned.go net分支),
+// 段子任务触发BanHook上报(母任务ID+目标URL+layer=net) → master归一到母任务把该目标
+// 追加|x=标记重入段队列由其他节点重扫(见master/consumer.go resolveBannedTaskID)。
+// 段项本身不带|x=标记, cluster.ParseBannedExclude按无标记处理零影响。
+const segItemPrefix = "SEGMENT|"
+
+// bannedSkipDropLimit v4.2.2 banned-retry: exclude标记项连续跳过丢弃阈值(防单节点弹跳死循环)
+const bannedSkipDropLimit = 20
+
+// skipIfExcludedForSelf v4.2.2 banned-retry: exclude标记是否排除本节点。
+// 返回(剥标记后的工作项, 是否应跳过)。无标记旧工作项零影响;
+// SEGMENT段项(master切段)不带|x=标记, cluster.ParseBannedExclude按无标记处理零影响。
+func skipIfExcludedForSelf(work string) (string, bool) {
+	clean, excluded, node := cluster.ParseBannedExclude(work)
+	if !excluded {
+		return work, false // 无标记: 原样放行
+	}
+	if node == opt.nodeID {
+		return clean, true // exclude==自己: 本节点出口IP已被封, 跳过
+	}
+	return clean, false // exclude≠自己: 剥标记照常执行
+}
+
+// segmentChildTask 解析段工作项为段子任务(v80端口分段工作窃取):
+// 格式: SEGMENT|{子任务ID}|{端口切片}; 全部目标从task:seg:{母任务ID}:targets键GET(换行分隔)。
+// 段子任务与v66静态分段子任务完全同构: 全部目标+自己的端口段+母任务扫描选项, Mode清空=全流程,
+// 走既有-node-exec子进程路径(独立进程组可秒停)。
+// 旧版节点兼容: 无此前缀解析能力 → 按普通pull批把整项当单个垃圾目标快速跳过(无害降级)。
+// 目标键缺失(TTL过期/Redis异常)返回false按普通pull批兜底, 段计数不增由master安全阀收尾。
+func segmentChildTask(parent *cluster.Task, work string) (*cluster.Task, bool) {
+	if !strings.HasPrefix(work, segItemPrefix) {
+		return nil, false
+	}
+	parts := strings.SplitN(strings.TrimPrefix(work, segItemPrefix), "|", 2)
+	if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
+		return nil, false
+	}
+	tctx, tc := context.WithTimeout(context.Background(), 5*time.Second)
+	raw, err := rdb.Get(tctx, cluster.SegTargetsKey(parent.ID)).Result()
+	tc()
+	if err != nil || strings.TrimSpace(raw) == "" {
+		gologger.Warning().Msgf("段目标键缺失, 段丢弃(母任务安全阀会收尾): %s <- %s", parent.ID, work)
+		return nil, false
+	}
+	child := *parent
+	child.ID = parts[0]
+	child.Ports = parts[1]
+	child.Targets = splitWorkItem(raw)
+	child.Options = parent.Options
+	child.Options.Mode = ""      // 清pull标记: 静态全流程执行(与v66静态分段行为一致)
+	child.Options.ScanPhase = "" // 无阶段路由, 一次性跑完
+	return &child, true
+}
+
 // runPullLoop pull模式拉取循环: BRPopLPush工作项(原子转入本节点在途队列) → 子进程执行
 // → 计数 → LRem在途 → 循环直到队列空。多节点同抢一个队列, 谁空闲谁领得多;
 // 中途stop=kill子进程+剩余工作项留队列(master可重推);
@@ -179,7 +235,8 @@ func runPullLoop(ctx context.Context, task *cluster.Task) {
 	defer runningSet.Delete(hbKey)
 
 	gologger.Info().Msgf("进入pull循环: %s 队列=%s", task.ID, qkey)
-	idle := 0 // 连续空手次数: 描述子可能先于master灌工作项到达, 要容忍前几个10s空窗
+	idle := 0        // 连续空手次数: 描述子可能先于master灌工作项到达, 要容忍前几个10s空窗
+	skipStreak := 0  // v4.2.2 banned-retry: exclude标记项连续跳过次数(超限丢弃防死循环)
 	for {
 		select {
 		case <-ctx.Done():
@@ -203,8 +260,43 @@ func runPullLoop(ctx context.Context, task *cluster.Task) {
 			continue
 		}
 		idle = 0
-		gologger.Info().Msgf("pull领取: %s <- %s", task.ID, work)
-		execChild(ctx, task, work)
+		// ---- v4.2.2 banned-retry: exclude标记领用过滤 ----
+		// 工作项尾部|x={被封节点ID}=封禁排除标记(master换IP重试灌入): 该节点出口IP已被
+		// 目标WAF封, 不得再领该目标。
+		// exclude==自己 → RPUSH回队尾让别的节点领(不计数/不算收工, 不影响idle空手判定),
+		// 并立即LRem在途项(防master procPendingFor误判本节点仍在跑导致任务收尾卡住);
+		// exclude≠自己或无标记 → 剥掉|x=后缀按原逻辑处理(剥离防splitWorkItem把标记当目标)。
+		if clean, skip := skipIfExcludedForSelf(work); skip {
+			skipStreak++
+			if skipStreak >= bannedSkipDropLimit {
+				// 防死循环安全阀: 单节点集群/全员出口IP都被封时, 标记项只会在本节点
+				// 无限弹跳 — 连续跳过超限直接丢弃该重试项(master bancount封顶2次/目标,
+				// 丢弃只损失换IP重试机会, 不影响done收尾判定)。SEGMENT段项不带标记, 不受影响。
+				gologger.Warning().Msgf("[banned-retry] 连续跳过%d次, 丢弃exclude工作项(疑似全员被封): %.120s", skipStreak, work)
+			} else {
+				rdb.RPush(ctx, qkey, work) // 回队尾: 让未被排除的节点领
+			}
+			rctx, rc := context.WithTimeout(context.Background(), 5*time.Second)
+			rdb.LRem(rctx, procKey, 0, work) // 移出在途队列(值=work原始串精确匹配)
+			rc()
+			continue
+		} else {
+			work = clean    // 剥|x=标记后继续(分段分流/execChild拿到的都是干净工作项)
+			skipStreak = 0  // 正常工作项重置连跳计数
+		}
+		if child, ok := segmentChildTask(task, work); ok {
+			// v80 段领取: 派段子任务走静态子进程(全目标×段端口), 完成即段计数+1
+			// (成败都算 — 工作项已被消费, 失败不重试避免毒丸, 与pull批同哲学; 计数唯一落点=父循环)
+			gologger.Info().Msgf("段领取: %s <- %s 端口=%s", task.ID, child.ID, child.Ports)
+			execChild(ctx, child, "")
+			sctx, sc := context.WithTimeout(context.Background(), 5*time.Second)
+			rdb.Incr(sctx, cluster.SegDoneKey(task.ID))
+			rdb.Expire(sctx, cluster.SegDoneKey(task.ID), 24*time.Hour)
+			sc()
+		} else {
+			gologger.Info().Msgf("pull领取: %s <- %s", task.ID, work)
+			execChild(ctx, task, work)
+		}
 		// 批次收尾(完成/被杀都算): 从在途队列移除。值=work原始串, 与BRPopLPush
 		// 入队的元素完全一致, 精确匹配。重试3次: 高负载节点(portmux/双任务叠跑)LRem
 		// 可能超时静默失败, 残留由master的procPendingFor安全阀兜底清(节点收工=批次已计done)
@@ -395,6 +487,38 @@ func executeScan(ctx context.Context, task *cluster.Task) error {
 		}
 	})
 	defer ddout.SetOutputHook(nil)
+
+	// v4.2.2 banned-retry: 封禁感知上报hook(pull模式+段任务注入) —
+	// 引擎判出口IP被目标封禁后, 经结果队列(queue:results)上报type=banned信封:
+	// URI=被封目标根URL, am=本节点ID, phase=当前pull阶段, layer=net(防火墙封堵, TCP连不上)/
+	// http(WAF封禁, 连得上但拦)。master消费后把该目标追加exclude标记(|x=节点ID)重入
+	// pull队列, 换其他节点出口IP重扫消灭漏报。段任务(Seg=true, Mode已清空)同样注入:
+	// 段子任务跑静态全流程(端口扫描+Web探针同进程, 网络层前提数据齐备), master按段ID
+	// 后缀归一到母任务回灌段队列(见master/consumer.go resolveBannedTaskID)。
+	if task.Options.Mode == "pull" || task.Options.Seg {
+		engine.SetBanHook(func(layer, target string) {
+			msg := ddout.OutputMessage{
+				Type:          "banned",
+				URI:           target,
+				AdditionalMsg: opt.nodeID,
+				Phase:         task.Options.ScanPhase,
+				Layer:         layer,
+			}
+			raw, err := msg.ToJson()
+			if err != nil {
+				return
+			}
+			env := cluster.ResultEnvelope{TaskID: task.ID, NodeID: opt.nodeID, Msg: json.RawMessage(raw)}
+			b, _ := json.Marshal(env)
+			cctx, cc := context.WithTimeout(ctx, 5*time.Second)
+			defer cc()
+			if err := rdb.LPush(cctx, cluster.QueueResults, string(b)).Err(); err != nil {
+				// 失败兜底重试一次(不阻塞扫描主流程, 与OutputHook同哲学)
+				_ = rdb.LPush(context.Background(), cluster.QueueResults, string(b)).Err()
+			}
+		})
+		defer engine.SetBanHook(nil)
+	}
 
 	// 填GlobalConfig
 	o := task.Options

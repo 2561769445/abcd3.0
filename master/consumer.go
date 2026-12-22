@@ -5,7 +5,10 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"regexp"
+	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"abcd/cluster"
@@ -68,11 +71,11 @@ func consumeQueue(ctx context.Context, rdb *redis.Client) {
 		if len(res) < 2 {
 			continue
 		}
-		handleResult(res[1])
+		handleResult(rdb, res[1])
 	}
 }
 
-func handleResult(payload string) {
+func handleResult(rdb *redis.Client, payload string) {
 	var env cluster.ResultEnvelope
 	if err := json.Unmarshal([]byte(payload), &env); err != nil {
 		gologger.Warning().Msgf("结果信封解析失败: %v", err)
@@ -105,6 +108,10 @@ func handleResult(payload string) {
 
 	switch msg.Type {
 	case "GoPoc":
+		// waf-filter: 入库前误报过滤(GoPoc证据含拦截页指纹且极短 → 不入库只记日志)
+		if st, body := extractGoPocResp(msg.GoPoc); wafBlockFilter("gopoc", msg.GoPoc.PocName, msg.GoPoc.Target, st, body) {
+			break
+		}
 		vulnChan <- vulnInsert{
 			taskID: env.TaskID, nodeID: env.NodeID, source: "gopoc",
 			vulnID: msg.GoPoc.PocName, severity: normSeverity(msg.GoPoc.Security),
@@ -122,12 +129,26 @@ func handleResult(payload string) {
 	case "Nuclei":
 		// msg.Nuclei 字段带完整 ResultEvent JSON, 从中精提severity/templateID/target
 		vulnID, sev, target := parseNucleiJSON(msg.Nuclei, msg.Show, msg.URI)
+		// waf-filter: 入库前误报过滤(403/429拦截页被Nuclei模板误命中 → 不入库只记日志)
+		st, body := extractNucleiResp(msg.Nuclei)
+		if body == "" {
+			body = msg.Show // 无响应体时以Show兜底(极短, 基本只对指纹规则有效)
+		}
+		if wafBlockFilter("nuclei", vulnID, target, st, body) {
+			break
+		}
 		vulnChan <- vulnInsert{
 			taskID: env.TaskID, nodeID: env.NodeID, source: "nuclei",
 			vulnID: vulnID, severity: sev,
 			target: target, detail: msg.Show,
 			extra: string(env.Msg),
 		}
+	case "banned":
+		// v4.2.2 banned-retry: 封禁感知换IP重试调度(节点出口IP被目标封禁后,
+		// 该目标追加exclude标记重入pull队列换IP重扫, 消灭漏报)。
+		// 不入资产/漏洞库: URI=被封目标根URL, am=被封节点ID, phase=pull阶段,
+		// layer=net(防火墙封堵, TCP连不上)/http(WAF封禁, 连得上但拦)。
+		handleBannedRetry(rdb, env.TaskID, msg.URI, msg.AdditionalMsg, msg.Phase, msg.Layer)
 	default:
 		assetChan <- assetInsert{
 			taskID: env.TaskID, nodeID: env.NodeID, assetType: msg.Type,
@@ -220,6 +241,255 @@ func parseNucleiJSON(raw, show, fallbackTarget string) (name, sev, target string
 		sev = "info"
 	}
 	return
+}
+
+// ---------------- WAF拦截页误报过滤(用户要求漏洞零误报) ----------------
+// 背景: WAF拦截页被当漏洞证据(403/429响应里的拦截页被Nuclei模板误命中)。
+// 过滤动作: 不入库, 只记[waf-filter]日志+包级atomic计数(累计值随日志输出)。
+
+// wafFilteredTotal 被过滤误报累计数(包级atomic, 接入[waf-filter]日志)
+var wafFilteredTotal atomic.Uint64
+
+// wafPageFingerprints WAF拦截页指纹(统一小写, 对响应体做大小写不敏感匹配)
+var wafPageFingerprints = []string{
+	// 中文盾拦截提示页
+	"请完成安全验证", "访问被拒绝", "拦截提示", "安全检查", "防火墙", "您的请求被拦截", "疑似攻击",
+	// WAF/CDN产品标识
+	"yunsuo", "safedog", "aliyun-waf", "aliyun_sec", "chuangting", "btwaf", "x-waf",
+	"cloudflare", "imperva", "incapsula", "akamai", "tencent-waf", "wzws", "wzws-cgi",
+	// 通用拦截词
+	"request blocked", "access denied", "forbidden by waf",
+}
+
+// vulnEvidenceWords 真洞证据白名单(小写): 命中任一即免过滤 —
+// 拦截页里偶带这些词的概率低, 真洞证据权重更高, 一票放行防误杀
+var vulnEvidenceWords = []string{
+	"password", "root:", "sql syntax", "token", "conf",
+	"at org.", "java.", // 后端堆栈
+}
+
+// vulnFeatureWords 漏洞特征词(小写): 403短响应豁免判定 — 含任一视为可能真洞, 不过滤
+var vulnFeatureWords = []string{
+	"admin", "password", "sql", "token", "root:", "passwd", "config", "conf",
+	"login", "success", "flag", "jdbc", "session", "key", "secret",
+}
+
+// containsAny low中是否包含列表任一项(调用方已传小写体, 列表统一小写)
+func containsAny(low string, list []string) bool {
+	for _, w := range list {
+		if strings.Contains(low, w) {
+			return true
+		}
+	}
+	return false
+}
+
+// parseRawResp 解析原始HTTP响应串: 状态行取状态码, 首个空行之后为响应体
+func parseRawResp(s string) (status int, body string) {
+	first := s
+	if i := strings.IndexAny(s, "\r\n"); i >= 0 {
+		first = s[:i]
+	}
+	// 状态行形如 "HTTP/1.1 403 Forbidden", 第二段为状态码
+	if f := strings.Fields(first); len(f) >= 2 {
+		if v, err := strconv.Atoi(f[1]); err == nil && v >= 100 && v < 600 {
+			status = v
+		}
+	}
+	body = s
+	for _, sep := range []string{"\r\n\r\n", "\n\n"} {
+		if i := strings.Index(s, sep); i >= 0 {
+			body = s[i+len(sep):]
+			break
+		}
+	}
+	return status, body
+}
+
+// extractNucleiResp 从Nuclei ResultEvent JSON提取HTTP状态码与响应体。
+// 兼容两种格式: 老版(v71线上)response为原始响应串(HTTP/1.1 403 ...\r\n\r\n<body>);
+// 新版response为对象{status,status_code,body}(防升级后静默失效, 拿不到时状态码返回0)。
+func extractNucleiResp(raw string) (status int, body string) {
+	if raw == "" {
+		return 0, ""
+	}
+	var probe struct {
+		Response   json.RawMessage `json:"response"`
+		StatusCode int             `json:"status_code"`
+		Status     int             `json:"status"`
+	}
+	if err := json.Unmarshal([]byte(raw), &probe); err != nil {
+		return 0, ""
+	}
+	status = probe.StatusCode
+	if status == 0 {
+		status = probe.Status
+	}
+	if len(probe.Response) == 0 {
+		return status, ""
+	}
+	// 字符串形式: 原始响应串
+	var respStr string
+	if err := json.Unmarshal(probe.Response, &respStr); err == nil && respStr != "" {
+		return parseRawResp(respStr)
+	}
+	// 对象形式: {status, body}
+	var respObj struct {
+		Status     int    `json:"status"`
+		StatusCode int    `json:"status_code"`
+		Body       string `json:"body"`
+	}
+	if err := json.Unmarshal(probe.Response, &respObj); err == nil {
+		if status == 0 {
+			if respObj.Status != 0 {
+				status = respObj.Status
+			} else {
+				status = respObj.StatusCode
+			}
+		}
+		return status, respObj.Body
+	}
+	return status, ""
+}
+
+// extractGoPocResp 拼接GoPoc证据文本(info_left/info_right/show_msg/description)作响应体;
+// GoPoc信封无HTTP状态码, 返回0 — 过滤只走"短证据+指纹"兜底规则(③)
+func extractGoPocResp(g ddout.GoPocsResultType) (int, string) {
+	return 0, strings.Join([]string{g.InfoLeft, g.InfoRight, g.ShowMsg, g.Description}, "\n")
+}
+
+// wafBlockFilter WAF拦截页误报过滤(用户要求漏洞零误报):
+// 命中拦截页指纹的403/429类"漏洞"不入库, 只记日志。返回true=应过滤不入库。
+// 判定顺序: ①白名单豁免(明确漏洞证据词, 防误杀真洞) → ②403/429+拦截页指纹
+// → ③无状态码时短证据(<200)+指纹(GoPoc兜底) → ④403+超短响应(<200)+无漏洞特征词(纯拦截页)。
+func wafBlockFilter(source, templateID, target string, status int, body string) bool {
+	low := strings.ToLower(body)
+	// ① 白名单豁免: 响应体含明确漏洞证据词 → 真洞, 不过滤照常入库
+	if containsAny(low, vulnEvidenceWords) {
+		return false
+	}
+	// ② 响应体命中拦截页指纹(取首个命中项作日志展示)
+	fp := ""
+	for _, f := range wafPageFingerprints {
+		if strings.Contains(low, f) {
+			fp = f
+			break
+		}
+	}
+	// ③ 状态码403/429 且响应体含拦截页指纹 → WAF拦截页被模板误命中, 过滤
+	if fp != "" && (status == 403 || status == 429) {
+		return wafFilterHit(templateID, target, fp)
+	}
+	// ④ 无状态码(GoPoc类)且证据极短: 纯拦截页证据文本, 指纹命中即过滤;
+	//    长证据(真洞页面常带CDN脚注如cloudflare)不误杀
+	if fp != "" && status == 0 && len(body) > 0 && len(body) < 200 {
+		return wafFilterHit(templateID, target, fp)
+	}
+	// ⑤ 403 + 响应体<200 + 无漏洞特征词: 纯拦截页都极短, 过滤
+	if status == 403 && len(body) < 200 && !containsAny(low, vulnFeatureWords) {
+		return wafFilterHit(templateID, target, "403短响应无漏洞特征")
+	}
+	return false
+}
+
+// wafFilterHit 过滤落地: 计数+日志(只记日志不入库)
+func wafFilterHit(templateID, target, hit string) bool {
+	n := wafFilteredTotal.Add(1)
+	gologger.Warning().Msgf("[waf-filter] 过滤误报: 模板%s @目标%s (命中指纹: %s) [累计%d]", templateID, target, hit, n)
+	return true
+}
+
+// ---------------- v4.2.2 banned-retry: 封禁感知换IP重试调度 ----------------
+// 背景: 扫描节点出口IP被目标WAF封禁后, 该目标的所有后续响应都是拦截页 → 漏报。
+// 节点检测(见engine/banned.go)连续封禁信号达阈值后上报type=banned消息 → 这里重试调度:
+// 把被封目标串追加exclude标记(原工作项格式后追加"|x={被封节点ID}")重入pull队列,
+// 未被封节点领用重扫, 被封节点领到自动跳过(见node/runner.go领用过滤)。
+
+// bannedRetryMax 每目标换IP重试上限: bancount:{taskID}:{目标} 计数超过即不再重试
+// (防无限循环 — 全部节点出口IP都被封就该停, 剩余漏报接受)
+const bannedRetryMax = 2
+
+// handleBannedRetry banned消息处理(经queue:results信封复用现有上报通道):
+// a. 任务必须仍在跑(queued/scanning), 终态/已删不复活队列; phase缺省时从任务options兜底解析
+//    段子任务上报ID=母任务ID-sN(v4.2.2 net段任务也注入封禁hook) → 先归一到母任务ID再核查,
+//    回灌母任务段队列(段拉取循环只认母任务键, 灌子任务键会成僵尸队列)
+// b. 每目标重试封顶bannedRetryMax次(Redis INCR计数, 24h过期随任务生命周期自然清零;
+//    网络层net/应用层http共用同一上限 — 两套检测计数独立, 重试调度合一)
+// c. 队列查重: 该目标的exclude重试项已在队(上次换IP还没被领走)不重复入队
+// d. 重试项=单目标串+"|x="+被封节点ID → 其他节点领到剥标记重扫(目标级重试, 只重扫被封目标
+//    不整批重跑; 原批次若已在本节点在途, 其结果照常入库, 资产唯一键ON CONFLICT挡重复)
+func handleBannedRetry(rdb *redis.Client, taskID, target, nodeID, phase, layer string) {
+	target = strings.TrimSpace(target)
+	if target == "" || nodeID == "" || taskID == "" {
+		return
+	}
+	ctx, cc := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cc()
+	taskID = resolveBannedTaskID(taskID)
+	// a. 任务活性核查: 只重试还在跑的任务, 防终态/删除后LPUSH复活僵尸队列
+	var status, options string
+	if db.QueryRow(`SELECT status, options FROM tasks WHERE id=$1`, taskID).Scan(&status, &options) != nil ||
+		(status != "queued" && status != "scanning") {
+		gologger.Info().Msgf("[banned-retry] 任务已终态/不存在, 跳过重试: %s 目标=%s", taskID, target)
+		return
+	}
+	if phase == "" {
+		// phase兜底: 节点未携带(旧版节点)时从任务options解析ScanPhase
+		var opts cluster.ScanOptions
+		if json.Unmarshal([]byte(options), &opts) == nil {
+			phase = opts.ScanPhase
+		}
+	}
+	qkey := cluster.QueuePullKey(taskID, phase)
+	// b. 每目标重试上限: INCR原子计数>2不再重试(键24h过期, 任务重跑计数自然清零)
+	ckey := cluster.BanCountPrefix + taskID + ":" + target
+	n, err := rdb.Incr(ctx, ckey).Result()
+	if err == nil {
+		rdb.Expire(ctx, ckey, 24*time.Hour)
+	}
+	if n > bannedRetryMax {
+		gologger.Info().Msgf("[banned-retry] 目标%s重试已达上限%d次, 放弃(疑似全部节点出口IP被封)", target, bannedRetryMax)
+		return
+	}
+	// c. 队列查重: 已有含该目标的exclude重试项在队(含该目标的旧批同判, 避免重复堆积)
+	items, _ := rdb.LRange(ctx, qkey, 0, -1).Result()
+	for _, it := range items {
+		if strings.Contains(it, target) && strings.Contains(it, cluster.BannedExcludeMark) {
+			return
+		}
+	}
+	// d. 重试项入队(LPUSH队头: 尽快被未封节点领走)
+	if err := rdb.LPush(ctx, qkey, cluster.WrapBannedExclude(target, nodeID)).Err(); err != nil {
+		gologger.Warning().Msgf("[banned-retry] 重试工作项入队失败 %s: %v", qkey, err)
+		return
+	}
+	if layer == "" {
+		layer = "http" // 旧版节点不带layer字段, 兜底按应用层展示
+	}
+	gologger.Info().Msgf("[banned-retry][%s] 目标%s从节点%s换IP重试(第%d次)", layer, target, nodeID, n)
+}
+
+// segChildIDRe 段子任务ID后缀(v80切段命名: 母任务ID+"-sN")
+var segChildIDRe = regexp.MustCompile(`-s[0-9]+$`)
+
+// resolveBannedTaskID 段子任务封禁上报归一: 段子任务(taskID=母ID-sN)的封禁hook挂在子任务上,
+// 上报ID带-sN后缀 — 段队列/计数键/bancount都认母任务ID, 回灌母任务键(段拉取循环只认它)。
+// 母任务行存在才归一(防御: 母任务被删时保留原ID走后面的活性核查自然拒绝);
+// 普通任务ID不以-sN结尾的零影响。
+func resolveBannedTaskID(taskID string) string {
+	loc := segChildIDRe.FindStringIndex(taskID)
+	if loc == nil {
+		return taskID
+	}
+	parent := taskID[:loc[0]]
+	if parent == "" {
+		return taskID
+	}
+	var status string
+	if db.QueryRow(`SELECT status FROM tasks WHERE id=$1`, parent).Scan(&status) == nil {
+		return parent
+	}
+	return taskID
 }
 
 // batchWriter 攒批写入: 每N条或每interval落地一次。

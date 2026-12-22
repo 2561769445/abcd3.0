@@ -784,7 +784,8 @@ func cleanupTask(c *gin.Context, id string) {
 	delPullQueues(c, rdb, id)
 	rdb.Del(c, cluster.PullTotalPrefix+id, cluster.PullDonePrefix+id,
 		"task:phase1wait:"+id, cluster.ProgressPrefix+id, cluster.TaskStatePrefix+id, "task:pull:phase2total:"+id,
-		"task:procwait:"+id) // v68: 在途残留确认计数键(有TTL自灭, 清理求干净)
+		"task:procwait:"+id, // v68: 在途残留确认计数键(有TTL自灭, 清理求干净)
+		cluster.SegTotalKey(id), cluster.SegDoneKey(id), cluster.SegTargetsKey(id), "task:segwait:"+id) // v80: 段计数/目标/安全阀键
 	forgetETA(id)
 	ForgetTask(id)
 	// 3) 从所有节点专属队列清本任务描述子
@@ -812,13 +813,15 @@ func cleanupQueueByID(c *gin.Context, qkey, taskID string) {
 func handleDeleteTask(c *gin.Context) {
 	id := c.Param("id")
 	cleanupTask(c, id) // v57: 先全量清理再删行
+	// v80: 段子任务ID前缀(母ID+"-sN"), 段母任务删除时段子任务的数据一并级联
+	like := id + "-s%"
 	// v77: 级联删除该任务的资产/漏洞/凭据台账数据 — 删任务=数据同步消失, 不留孤儿行
 	tx, err := db.Begin()
 	if err == nil {
 		defer tx.Rollback()
-		if _, err = tx.Exec(`DELETE FROM assets WHERE task_id=$1`, id); err == nil {
-			if _, err = tx.Exec(`DELETE FROM vulns WHERE task_id=$1`, id); err == nil {
-				_, err = tx.Exec(`DELETE FROM credentials WHERE task_id=$1`, id)
+		if _, err = tx.Exec(`DELETE FROM assets WHERE task_id=$1 OR task_id LIKE $2`, id, like); err == nil {
+			if _, err = tx.Exec(`DELETE FROM vulns WHERE task_id=$1 OR task_id LIKE $2`, id, like); err == nil {
+				_, err = tx.Exec(`DELETE FROM credentials WHERE task_id=$1 OR task_id LIKE $2`, id, like)
 			}
 		}
 		if err == nil {
@@ -830,7 +833,7 @@ func handleDeleteTask(c *gin.Context) {
 		c.JSON(500, gin.H{"error": "级联删除失败: " + err.Error()})
 		return
 	}
-	if _, err := db.Exec(`DELETE FROM tasks WHERE id=$1`, id); err != nil {
+	if _, err := db.Exec(`DELETE FROM tasks WHERE id=$1 OR id LIKE $2`, id, like); err != nil {
 		gologger.Error().Msgf("删除任务落库失败 %s: %v", id, err)
 		c.JSON(500, gin.H{"error": "删除落库失败: " + err.Error()})
 		return
@@ -848,6 +851,8 @@ func handleStopTask(c *gin.Context) {
 		c.JSON(500, gin.H{"error": "停止落库失败: " + err.Error()})
 		return
 	}
+	// v80 段母任务: 段子任务行(id=母ID+"-sN")一并置stopped(节点侧由stop广播按"-s"前缀杀段子进程; 已终态的不动)
+	db.Exec(`UPDATE tasks SET status='stopped', finished_at=now() WHERE id LIKE $1 || '-s%' AND status IN ('pending','queued','scanning','stopping')`, id)
 	c.JSON(200, gin.H{"ok": true})
 }
 
@@ -862,6 +867,8 @@ func handleRetryTask(c *gin.Context) {
 		c.JSON(500, gin.H{"error": "重跑落库失败: " + err.Error()})
 		return
 	}
+	// v80 段母任务: 上一轮段子任务行置stopped(dispatchSegmentTask重建时会先删同ID旧行)
+	db.Exec(`UPDATE tasks SET status='stopped', finished_at=now() WHERE id LIKE $1 || '-s%' AND status IN ('pending','queued','scanning','stopping')`, id)
 	c.JSON(200, gin.H{"ok": true})
 }
 

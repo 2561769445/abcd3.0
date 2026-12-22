@@ -28,7 +28,49 @@ const (
 	// pull模式可靠领取: 节点BRPopLPush原子弹入本节点在途队列, 跑完LRem。
 	// 节点掉线时master把在途项搬回公共队列(100%不丢)
 	QueuePullProcPrefix = "queue:pullproc:" // key=queue:pullproc:{nodeID}:{taskID}[:{phase}], 元素=原始工作项串
+
+	// 端口分段工作窃取(v80): 段计数键挂在母任务ID下, master按 done==total 判收尾
+	SegPrefix = "task:seg:" // key=task:seg:{taskID}:total 总段数(master切段时SET) / :done 已完成段数(节点每完成一段INCR)
 )
+
+// SegTotalKey / SegDoneKey 段计数键: 母任务切段总数 / 节点已完成段数(成败都算, 工作项已消费不重试)
+func SegTotalKey(taskID string) string { return SegPrefix + taskID + ":total" }
+func SegDoneKey(taskID string) string  { return SegPrefix + taskID + ":done" }
+
+// SegTargetsKey 段任务全目标键(母任务ID → 换行分隔目标串, TTL 24h):
+// 目标放Redis键而不随段工作项携带 — 旧版节点把段工作项当普通pull批拆目标时,
+// 单元素垃圾目标会快速失败无害跳过; 若目标随项携带, 旧节点会拆出真目标按母任务全端口扫(重)
+func SegTargetsKey(taskID string) string { return SegPrefix + taskID + ":targets" }
+
+// ---------- v4.2.2 banned-retry: 封禁感知换IP重试(节点出口IP被目标WAF封禁后, 该目标换其他节点IP重扫) ----------
+
+// BannedExcludeMark 工作项尾部排除标记: 重试工作项 = 目标串 + "|x=" + 被封节点ID。
+// 节点领用时exclude==自己 → RPUSH回队尾让别的节点领; exclude≠自己或无标记 → 剥标记照常执行。
+const BannedExcludeMark = "|x="
+
+// BanCountPrefix 每目标换IP重试计数键前缀: key=bancount:{taskID}:{目标}, INCR计数超上限不再重试
+const BanCountPrefix = "bancount:"
+
+// ParseBannedExclude 解析工作项尾部exclude标记。
+// 返回(剥标记后的工作项, 是否带标记, 被排除的节点ID)。
+// 只认尾部"|x=<干净节点名>": 尾部含换行/逗号/竖线视为误命中(SEGMENT段串/批内正文),
+// 按无标记处理 — 无标记旧工作项零影响。
+func ParseBannedExclude(work string) (string, bool, string) {
+	i := strings.LastIndex(work, BannedExcludeMark)
+	if i < 0 {
+		return work, false, ""
+	}
+	tail := work[i+len(BannedExcludeMark):]
+	if tail == "" || strings.ContainsAny(tail, "\n,|") {
+		return work, false, ""
+	}
+	return work[:i], true, tail
+}
+
+// WrapBannedExclude 给目标串追加exclude标记(master生成重试工作项用)
+func WrapBannedExclude(target, nodeID string) string {
+	return target + BannedExcludeMark + nodeID
+}
 
 // QueuePullProcKey 节点pull在途队列键: 元素=原始工作项串(与公共队列完全同格式),
 // 键名自带nodeID/taskID/phase路由信息(master回收/清理按解析, 节点LRem按值精确匹配)。
@@ -133,6 +175,13 @@ type ScanOptions struct {
 	JSAPIScan bool `json:"js,omitempty"`
 	// abcd扩展: pull模式(目标逐条进Redis工作队列, 节点拉取式认领, 肥瘦自动均衡)
 	Mode string `json:"mode,omitempty"` // 空=整任务模式(旧行为); "pull"=拉模式
+	// abcd扩展: 端口分段工作窃取(v80) — Mode=pull+Seg=true=端口分段母任务:
+	// master切段(段数=在线节点数×2)后段工作项(SEGMENT|子任务ID|端口切片)进
+	// queue:pull:{id}公共队列(全目标在task:seg:{id}:targets键, 节点领段时GET),
+	// 节点领段fork静态子进程跑, 快节点做完自动领下一段。
+	// 段子任务行(PG options)也带Seg=true但Mode为空(静态全流程执行; recoverStalled跳过/
+	// 完成通知只走母任务统一推一次)
+	Seg bool `json:"seg,omitempty"`
 	// abcd扩展: 两阶段扫描 — 阶段1"ports"(只跑测绘+存活+端口+协议, 产出ip:port),
 	// 阶段2"web"(领ip:port批, 跑Web探针+目录+指纹+PoC); 空串=单阶段老行为
 	ScanPhase string `json:"scan_phase,omitempty"`

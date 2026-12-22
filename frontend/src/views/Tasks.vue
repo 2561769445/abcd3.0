@@ -366,8 +366,22 @@ async function save() {
     finally { saving.value = false }
     return
   }
-  // v67 分发决策: 勾选节点=静态指定(钉死该几台); 不选=全员并行 —
-  // 少目标+大端口范围走v66端口分段(静态均分每台一段, 对单目标最优);
+  // v4.2.1 CIDR按真实IP数计数(9个/24=2304 IP, 不再按9条误入分段; /8-/15超大段按大目标直接pull)
+  const countRealIPs = list => {
+    let n = 0
+    for (const t of list) {
+      const m = t.match(/^(\d{1,3}\.){3}\d{1,3}\/(\d{1,2})$/)
+      if (m) {
+        const pre = +m[2]
+        if (pre >= 16 && pre <= 32) n += Math.pow(2, 32 - pre)
+        else n += 100000
+      } else n += 1
+    }
+    return n
+  }
+  const realIPCount = countRealIPs(targets)
+  // v67/v80 分发决策: 勾选节点=窃取范围钉死该几台; 不选=全员并行 —
+  // 少目标+大端口范围走v80端口分段工作窃取(单母任务, master切段进公共队列动态领用);
   // 其余一律转拉模式(单任务进公共队列, 谁闲谁抢批 — 先干完的自动帮慢的, 掉线批次自动回收,
   // 根治"预分8份, 7台干完干等最慢1台"的短板)
   const explicit = !!(form.node_ids && form.node_ids.length)
@@ -380,13 +394,13 @@ async function save() {
     const m = seg.match(/^(\d+)-(\d+)$/)
     if (m && (!big0 || (+m[2] - +m[1]) > (big0.hi - big0.lo))) big0 = { lo: +m[1], hi: +m[2] }
   }
-  const canPortSplit = big0 && (big0.hi - big0.lo) >= 1000 && targets.length < nids.length
+  const canPortSplit = big0 && (big0.hi - big0.lo) >= 1000 && realIPCount < nids.length
   if (!explicit && !canPortSplit && nids.length > 1) {
     form.options.mode = 'pull'
     try {
       saving.value = true
       await api.post('/tasks', { name: form.name || '未命名任务', targets, ports: form.ports, node_id: '', options: form.options })
-      ElMessage.success(`已创建拉模式任务: ${targets.length}个目标进公共队列, ${nids.length}台节点动态抢单(先干完的自动帮慢的)`)
+      ElMessage.success(`已创建拉模式任务: ${realIPCount}个IP(${targets.length}条目标)进公共队列, ${nids.length}台节点动态抢单(先干完的自动帮慢的)`)
       dlg.value = false
       form.name = ''; form.targets = ''; form.ports = ''; form.node_ids = []; form.options = emptyOptions(); uploadedTargets.value = []
     } catch (e) { ElMessage.error(e.response?.data?.error || '创建失败') }
@@ -401,9 +415,10 @@ async function save() {
     } else {
       const nameMap = {}; nodes.value.forEach(n => nameMap[n.id] = n.name)
       const base = form.name || '未命名任务'
-      // v66 端口分段并行: 目标数<节点数 且 端口范围跨度≥1000时, 按端口段拆分 —
-      // 取最大的端口范围均分成N段, 每节点领一段扫全部目标(1个IP的全端口8台一起扫, 8倍提速);
-      // 其余散口/小段每台都带上; 多目标场景仍走目标轮询均分(每台拿自己的目标集, 端口完整)
+      // v80 端口分段工作窃取: 触发条件不变(realIPCount<节点数 且 最大端口跨度≥1000),
+      // 派发方式改队列 — 单母任务提交(mode=pull+seg), master按在线节点数×2切段进公共队列,
+      // 节点领段执行, 快节点做完自动领下一段(旧v66静态钉死: 每台一段, 快节点空闲慢节点拖全程);
+      // 勾选节点时node_id传清单=窃取范围钉死该几台; master侧每段建子任务行(前端展示/聚合同旧)
       const pstr = (form.ports || '').replace(/\s/g, '')
       let big = null, rest = []
       for (const seg of pstr.split(',').filter(Boolean)) {
@@ -411,18 +426,17 @@ async function save() {
         if (m) { if (!big || (+m[2] - +m[1]) > (big.hi - big.lo)) { if (big) rest.push(big.lo + '-' + big.hi); big = { lo: +m[1], hi: +m[2] } } else rest.push(seg) }
         else rest.push(seg)
       }
-      const portSplit = big && (big.hi - big.lo) >= 1000 && targets.length < nids.length
+      const portSplit = big && (big.hi - big.lo) >= 1000 && realIPCount < nids.length
       let k = 0
       if (portSplit) {
-        const step = Math.ceil((big.hi - big.lo + 1) / nids.length)
-        const extra = rest.join(',')
-        for (let s = big.lo; s <= big.hi; s += step) {
-          const id = nids[k % nids.length]
-          const slice = `${s}-${Math.min(s + step - 1, big.hi)}` + (extra ? ',' + extra : '')
-          await api.post('/tasks', { name: base + ' [' + (nameMap[id] || id) + ' ' + `${s}-${Math.min(s + step - 1, big.hi)}` + ']', targets, ports: slice, node_id: id, options: form.options })
-          k++
-        }
-        ElMessage.success(`已按端口分段拆成 ${k} 个子任务: ${targets.length}个目标 × 每台扫一段(${step}端口), ${k}台并行`)
+        await api.post('/tasks', {
+          name: base,
+          targets,
+          ports: form.ports,
+          node_id: explicit ? nids.join(',') : '',
+          options: { ...form.options, mode: 'pull', seg: true }
+        })
+        ElMessage.success(`已创建端口分段窃取任务: ${targets.length}个目标 × ${nids.length}台×2段动态领用, 快节点自动帮慢节点`)
       } else {
         // 勾选多节点: 目标轮询均分, 每节点一个子任务并行扫
         const buckets = {}; nids.forEach(id => buckets[id] = [])

@@ -332,6 +332,15 @@ func ctrlLoopOnce(ctx context.Context, cancel context.CancelFunc) error {
 					if f, ok := childCancels.Load(cm.TaskID); ok {
 						gologger.Info().Msgf("停止并发子任务: %s", cm.TaskID)
 						f.(context.CancelFunc)()
+					} else {
+						// v80 段任务: 母任务ID直查不到时按段子任务ID前缀(母ID+"-sN")杀段子进程
+						childCancels.Range(func(k, v interface{}) bool {
+							if ks, _ := k.(string); ks != "" && strings.HasPrefix(ks, cm.TaskID+"-s") {
+								gologger.Info().Msgf("停止段子任务: %s", ks)
+								v.(context.CancelFunc)()
+							}
+							return true
+						})
 					}
 				}
 				if cur, ok := currentTaskID.Load().(string); ok && (cm.TaskID == "" || cm.TaskID == cur) {

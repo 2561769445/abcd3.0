@@ -64,6 +64,10 @@ func CallHTTPx(urls []string, callBack func(resp runner.Result), proxy string, t
 			NoFallbackScheme:          true,
 			RandomAgent:               true,
 			Threads:                   threads,
+			// v4.2.2 banned-retry(net): Probe=true让探针失败结果带非空str进入回调链
+			// (runner对str==""的结果直接skip, 失败结果默认到不了banAwareCb —
+			// 网络层封堵检测需要dial级失败事件, 见engine/banned.go BanProbe net分支)
+			Probe: true,
 		}
 
 		if err := options.ValidateOptions(); err != nil {
@@ -117,6 +121,10 @@ func DirBrute(urls []string, callBack func(resp runner.Result), proxy string, th
 		NoFallbackScheme:          true,
 		RandomAgent:               true,
 		Threads:                   threads,
+		// v4.2.2 banned-retry(net): 同CallHTTPx — 目录探测的dial级失败也要进封禁计数。
+		// 失败结果resp.Path为空, DirBruteCallBack的后缀匹配天然不命中; 且目录回调都经
+		// banAwareCb包裹(scan.go), 失败结果在banAwareCb内被拦截不会进业务回调
+		Probe: true,
 	}
 
 	if err := options.ValidateOptions(); err != nil {

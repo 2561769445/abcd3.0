@@ -362,6 +362,12 @@ func DirBruteCallBack(resp runner.Result) {
 }
 
 func HostBindHTTPxCallBack(resp runner.Result) {
+	// v4.2.2 banned-retry(net): CallHTTPx/DirBrute开Probe=true后, dial级失败结果会进入回调链。
+	// 本回调未经banAwareCb包裹(域名绑定比对语义不同), 失败结果(A解析到但TCP连不上)会以
+	// StatusCode=0/Hashes=nil进下方比对逻辑 — 提前拦截防空指针与垃圾Domain-Bind输出
+	if resp.Err != nil {
+		return
+	}
 	ips := resp.A
 	path := resp.Path
 	newWeb := false

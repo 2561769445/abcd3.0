@@ -52,6 +52,8 @@ type OutputMessage struct {
 	AdditionalMsg string           `json:"am,omitempty"`
 	Show          string           `json:"-"`
 	Nuclei        string           `json:"nuclei,omitempty"`
+	Phase         string           `json:"phase,omitempty"` // v4.2.2 banned-retry: 仅type=banned消息用, 携带pull阶段(map/ports/deep)供master回灌队列, 其余类型留空
+	Layer         string           `json:"layer,omitempty"` // v4.2.2 banned-retry(net): 仅type=banned消息用, 封禁层级net=防火墙封堵(连不上)/http=WAF封禁(连得上但拦), 其余类型留空
 }
 
 func (o *OutputMessage) ToString() (string, error) {

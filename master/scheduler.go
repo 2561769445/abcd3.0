@@ -1,8 +1,10 @@
 package master
 
 import (
+	"net"
 	"database/sql"
 	"os"
+	"sort"
 	"strings"
 	"sync"
 
@@ -193,6 +195,12 @@ func dispatchTasks(ctx context.Context, rdb *redis.Client) {
 
 		// pull模式: 工作项(目标逐条)入工作队列, 描述子推给所有在线节点认领
 		if opts.Mode == "pull" {
+			// v80 端口分段工作窃取: 母任务(mode=pull+seg)切段进公共队列动态领用,
+			// 不再静态钉死节点; 切不了段(无大端口区间/无在线节点)回落普通pull派发
+			if opts.Seg && dispatchSegmentTask(ctx, rdb, p.id, p.name, p.ports, p.assigned, &opts, targets) {
+				db.Exec(`UPDATE tasks SET status='queued', started_at=now() WHERE id=$1`, p.id)
+				continue
+			}
 			if dispatchPullTask(ctx, rdb, p.id, p.name, p.ports, &opts, targets) {
 				db.Exec(`UPDATE tasks SET status='queued', started_at=now() WHERE id=$1`, p.id)
 				gologger.Info().Msgf("pull任务已派发: %s 工作项=%d", p.id, len(targets))
@@ -202,7 +210,8 @@ func dispatchTasks(ctx context.Context, rdb *redis.Client) {
 
 		// v52 大任务自动转pull: 目标数超阈值时切拉模式 — 断点续跑(节点挂了工作项回队列被别的节点领走),
 		// 肥瘦自动均衡; 阈值环境变量ABCD_PULL_THRESHOLD(默认2000)
-		if int64(len(targets)) > pullThreshold() {
+		// v4.2.1 CIDR按展开IP计数(9个/24=2304>2000正确转pull; /8-/15超大段按10万计防巨型展开)
+		if realTargetCount(targets) > pullThreshold() {
 			opts.Mode = "pull"
 			// 传指针: dispatchPullTask内部算出的ScanPhase必须对调用者可见 —
 			// 值传递时返回后旧opts(scan_phase空)回写DB会覆盖内部回写的正确值,
@@ -371,6 +380,189 @@ func pushPullDescriptor(ctx context.Context, rdb *redis.Client, id, name, ports 
 		pushed++
 	}
 	return pushed > 0
+}
+
+// ---------- v80 端口分段工作窃取 ----------
+
+// dispatchSegmentTask 端口分段母任务派发(v80工作窃取改造):
+// 旧v66(前端)把65535端口切成N段静态钉死N台节点, 快节点做完自己段就空闲, 慢节点拖全程。
+// 新机制: master切段(段数=在线节点数×2, 细粒度给快节点多领机会), 段工作项推入
+// queue:pull:{id}公共队列, 节点runPullLoop领到SEGMENT|前缀工作项后fork静态子进程跑该段
+// (全目标+段端口, 与v66静态子任务执行完全一致), 快节点做完先领下一段=工作窃取。
+// 每段同步建PG子任务行(ports=段切片, 供前端展示/进度聚合/结果归属, 与v66子任务行同构)。
+// 返回false回落普通pull派发(无大端口区间/无在线节点/无有效目标)。
+func dispatchSegmentTask(ctx context.Context, rdb *redis.Client, id, name, ports, assigned string, opts *cluster.ScanOptions, targets []string) bool {
+	// 只对含大端口区间(跨度≥1000, 与前端分段触发条件同源)的任务切段; 留空=Top1000/纯散口 → 回落
+	lo, hi, rest, ok := parseBigRange(ports)
+	if !ok {
+		return false
+	}
+	nodeSet := segNodeSet(ctx, rdb, assigned)
+	if len(nodeSet) == 0 {
+		return false // 无在线节点: 保持pending下个tick再试
+	}
+	// 目标清洗(与dispatchPullTask同口径)
+	cleaned := make([]string, 0, len(targets))
+	for _, t := range targets {
+		if s := strings.TrimSpace(t); s != "" {
+			cleaned = append(cleaned, s)
+		}
+	}
+	if len(cleaned) == 0 {
+		return false
+	}
+	qkey := cluster.QueuePullKey(id, opts.ScanPhase)
+	// 幂等: 队列已有段工作项且total键在(描述子丢失重派场景)只补推描述子不重复切段;
+	// total缺失=僵尸队列(与dispatchPullTask同规矩): 清掉重建
+	if n, _ := rdb.LLen(ctx, qkey).Result(); n > 0 {
+		if total, terr := rdb.Get(ctx, cluster.SegTotalKey(id)).Int(); terr == nil && total > 0 {
+			return pushPullDescriptor(ctx, rdb, id, name, ports, *opts)
+		}
+		delPullQueues(ctx, rdb, id)
+		rdb.Del(ctx, cluster.SegTotalKey(id), cluster.SegDoneKey(id))
+	}
+	// 切段: 段数=节点数×2(细粒度窃取, 快节点可多领), 上限=端口跨度(防step<1空段)
+	n := len(nodeSet) * 2
+	if span := hi - lo + 1; n > int(span) {
+		n = int(span)
+	}
+	step := (hi - lo + 1 + int64(n) - 1) / int64(n)
+	// 逐段建子任务行+段工作项: 子任务行与v66静态分段同构(全目标+段端口, status=queued),
+	// 但assigned_node留空(谁空闲谁领); 同ID旧子任务行先删(retry同母任务ID重跑场景)
+	extra := ""
+	if len(rest) > 0 {
+		extra = "," + strings.Join(rest, ",")
+	}
+	tb, _ := json.Marshal(cleaned)
+	items := make([]interface{}, 0, n)
+	for i, s := 0, lo; i < n && s <= hi; i, s = i+1, s+step {
+		segHi := s + step - 1
+		if segHi > hi {
+			segHi = hi
+		}
+		slice := fmt.Sprintf("%d-%d%s", s, segHi, extra)
+		childID := fmt.Sprintf("%s-s%d", id, i+1)
+		childOpts := *opts
+		childOpts.Mode = ""      // 段子任务清pull标记: 按静态全流程跑(与v66静态分段行为一致)
+		childOpts.ScanPhase = "" // 一次性全流程, 无阶段路由
+		childOpts.Seg = true     // 段行标记: recoverStalled跳过/static派发隔离/完成通知只走母任务
+		if _, err := db.Exec(`DELETE FROM tasks WHERE id=$1`, childID); err != nil {
+			gologger.Warning().Msgf("段子任务行清理失败 %s: %v", childID, err)
+			continue
+		}
+		if _, err := db.Exec(`INSERT INTO tasks (id,name,targets,target_count,ports,options,assigned_node,status,started_at)
+			VALUES ($1,$2,$3,$4,$5,$6,'','queued',now())`,
+			childID, fmt.Sprintf("%s [段%d %d-%d]", name, i+1, s, segHi), string(tb), len(cleaned), slice, mustJSON(childOpts)); err != nil {
+			gologger.Warning().Msgf("段子任务行创建失败 %s: %v", childID, err)
+			continue // 行建失败不入队: 段结果会成孤儿(被dropOrphans过滤)
+		}
+		// 段工作项: SEGMENT|{子任务ID}|{端口切片}(目标串在task:seg:{id}:targets键, 节点领段时GET)
+		// 描述子保持空Targets/项不带目标 — 旧版节点收到会把段项当单个垃圾目标快速跳过(无害降级);
+		// 若目标随项携带, 旧节点splitWorkItem会拆出真目标按母任务全端口重扫
+		items = append(items, "SEGMENT|"+childID+"|"+slice)
+	}
+	if len(items) == 0 {
+		return false
+	}
+	// 全目标写共享键(节点领段GET): 段子任务跑全部目标×自己的端口段
+	rdb.Set(ctx, cluster.SegTargetsKey(id), strings.Join(cleaned, "\n"), 24*time.Hour)
+	rdb.Set(ctx, cluster.SegTotalKey(id), len(items), 0)
+	rdb.Del(ctx, cluster.SegDoneKey(id))
+	if err := rdb.RPush(ctx, qkey, items...).Err(); err != nil {
+		gologger.Warning().Msgf("段工作队列写入失败 %s: %v", id, err)
+		return false
+	}
+	gologger.Info().Msgf("段任务已切段: %s 段数=%d 窃取节点=%d 端口=%d-%d 目标=%d",
+		id, len(items), len(nodeSet), lo, hi, len(cleaned))
+	return pushPullDescriptor(ctx, rdb, id, name, ports, *opts)
+}
+
+// parseBigRange 拆端口串: 取最大"lo-hi"区间与其余散口(与前端v66分段同源口径, 跨度≥1000才分段)
+func parseBigRange(ports string) (lo, hi int64, rest []string, ok bool) {
+	for _, seg := range strings.Split(strings.ReplaceAll(ports, " ", ""), ",") {
+		if seg == "" {
+			continue
+		}
+		k := strings.IndexByte(seg, '-')
+		if k <= 0 {
+			rest = append(rest, seg)
+			continue
+		}
+		a, e1 := strconv.ParseInt(seg[:k], 10, 64)
+		b, e2 := strconv.ParseInt(seg[k+1:], 10, 64)
+		if e1 != nil || e2 != nil || a <= 0 || b < a || b > 65535 {
+			rest = append(rest, seg)
+			continue
+		}
+		if !ok || b-a > hi-lo {
+			if ok {
+				rest = append(rest, fmt.Sprintf("%d-%d", lo, hi)) // 原次大区间让位进散口
+			}
+			lo, hi, ok = a, b, true
+		} else {
+			rest = append(rest, seg)
+		}
+	}
+	if !ok || hi-lo < 1000 {
+		return 0, 0, nil, false
+	}
+	return lo, hi, rest, ok
+}
+
+// segNodeSet 段任务的窃取节点集: 母任务assigned_node带逗号清单(前端勾选节点)=窃取范围钉死该几台,
+// 空=全部在线节点。返回排序后的在线节点ID(排序保证切段命名/边界稳定)。
+func segNodeSet(ctx context.Context, rdb *redis.Client, assigned string) []string {
+	all, err := rdb.HGetAll(ctx, cluster.HashNodes).Result()
+	if err != nil {
+		return nil
+	}
+	want := map[string]bool{}
+	if s := strings.TrimSpace(assigned); s != "" {
+		for _, p := range strings.Split(s, ",") {
+			if p = strings.TrimSpace(p); p != "" {
+				want[p] = true
+			}
+		}
+	}
+	var out []string
+	for id := range all {
+		if nodeOnline(ctx, rdb, id) && (len(want) == 0 || want[id]) {
+			out = append(out, id)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+// segFinalize 段任务收尾: 母任务done+统一通知+全量清理(段子任务行已由节点state各自终态)
+func segFinalize(ctx context.Context, rdb *redis.Client, id string) {
+	db.Exec(`UPDATE tasks SET status='done', finished_at=now() WHERE id=$1`, id)
+	notifyTaskDone(id) // 段子任务不单独推送, 母任务完成统一推一次
+	purgeNodeQueues(ctx, rdb, id)
+	purgeProcQueues(ctx, rdb, id)
+	delPullQueues(ctx, rdb, id)
+	rdb.Del(ctx, cluster.SegTotalKey(id), cluster.SegDoneKey(id), cluster.SegTargetsKey(id), "task:segwait:"+id)
+	settleTask(ctx, rdb, id)
+	gologger.Info().Msgf("段任务完成: %s", id)
+}
+
+// realTargetCount 目标真实IP计数: CIDR展开(/16-/32), 超大网段(/8-/15)按10万计防巨型展开, 非CIDR按1
+func realTargetCount(targets []string) int64 {
+	var n int64
+	for _, t := range targets {
+		if i := strings.Index(t, "/"); i > 0 {
+			if ip := net.ParseIP(t[:i]); ip != nil && ip.To4() != nil {
+				if pre, err := strconv.Atoi(t[i+1:]); err == nil && pre >= 16 && pre <= 32 {
+					n += 1 << (32 - pre)
+					continue
+				}
+				n += 100000
+				continue
+			}
+		}
+		n++
+	}
+	return n
 }
 
 // pullThreshold 大任务自动转pull的目标数阈值(ABCD_PULL_THRESHOLD环境变量, 默认2000)
@@ -680,6 +872,18 @@ func syncProgress(ctx context.Context, rdb *redis.Client) {
 		var opts cluster.ScanOptions
 		_ = json.Unmarshal([]byte(t.options), &opts)
 		if opts.Mode == "pull" {
+			// v80 段任务: 进度=段计数"段 x/y"(段工作项无逐条计数口径), 段子任务行各自走静态进度
+			if opts.Seg {
+				if total, _ := rdb.Get(ctx, cluster.SegTotalKey(t.id)).Int(); total > 0 {
+					done, _ := rdb.Get(ctx, cluster.SegDoneKey(t.id)).Int()
+					if done > total {
+						done = total
+					}
+					db.Exec(`UPDATE tasks SET progress=$1, stage=$2 WHERE id=$3 AND status IN ('queued','scanning','stopping')`,
+						int(done*100/total), fmt.Sprintf("段 %d/%d", done, total), t.id)
+				}
+				continue
+			}
 			total, _ := rdb.Get(ctx, cluster.PullTotalPrefix+t.id).Int()
 			if total <= 0 {
 				// total键可能已清(TTL) — 从队列长度+done推
@@ -833,6 +1037,9 @@ func recoverStalled(ctx context.Context, rdb *redis.Client) {
 		_ = json.Unmarshal([]byte(options), &opts)
 		if opts.Mode == "pull" {
 			pullIDs = append(pullIDs, id)
+		} else if opts.Seg {
+			// v80 段子任务行: 由母任务段队列驱动, 不回pending走static派发(会与段队列双跑同段)
+			continue
 		} else {
 			normalIDs = append(normalIDs, id)
 		}
@@ -882,16 +1089,19 @@ func recoverStalled(ctx context.Context, rdb *redis.Client) {
 		}
 	}
 	// scanning: 6小时无结束 + 节点心跳里没人正在跑它 → 回收(避免长任务被误杀)
-	rows, err2 := db.Query(`SELECT id FROM tasks WHERE status='scanning' AND started_at < now() - interval '6 hours'`)
+	rows, err2 := db.Query(`SELECT id, options FROM tasks WHERE status='scanning' AND started_at < now() - interval '6 hours'`)
 	if err2 != nil {
 		return
 	}
 	defer rows.Close()
-	var ids []string
+	type scanRow struct {
+		id, options string
+	}
+	var ids []scanRow
 	for rows.Next() {
-		var id string
-		_ = rows.Scan(&id)
-		ids = append(ids, id)
+		var t scanRow
+		_ = rows.Scan(&t.id, &t.options)
+		ids = append(ids, t)
 	}
 	rows.Close()
 	if len(ids) == 0 {
@@ -903,6 +1113,7 @@ func recoverStalled(ctx context.Context, rdb *redis.Client) {
 	}
 	now := time.Now().Unix()
 	running := map[string]bool{}
+	var hbParts []string
 	for _, raw := range all {
 		var n nodeLive
 		if json.Unmarshal([]byte(raw), &n) == nil && now-n.Ts < 60 && n.RunningTask != "" {
@@ -910,15 +1121,36 @@ func recoverStalled(ctx context.Context, rdb *redis.Client) {
 			for _, part := range strings.Split(n.RunningTask, ",") {
 				if p := strings.TrimSpace(part); p != "" {
 					running[p] = true
+					hbParts = append(hbParts, p)
 				}
 			}
 		}
 	}
-	for _, id := range ids {
-		if !running[id] {
-			db.Exec(`UPDATE tasks SET status='pending', assigned_node='' WHERE id=$1 AND status='scanning'`, id)
+	for _, t := range ids {
+		var opts cluster.ScanOptions
+		_ = json.Unmarshal([]byte(t.options), &opts)
+		if opts.Seg {
+			// v80 段任务由段队列驱动(母任务心跳键=pull:{id}:{phase}, 段子任务孤儿由
+			// pullTaskDone的segwait安全阀收尾): 回pending会与段队列双跑, 跳过
+			continue
+		}
+		if !running[t.id] && !hbPullRunning(hbParts, t.id) {
+			db.Exec(`UPDATE tasks SET status='pending', assigned_node='' WHERE id=$1 AND status='scanning'`, t.id)
 		}
 	}
+}
+
+// hbPullRunning 心跳片段中是否有 pull:{id}: 前缀的拉取循环登记键(running_task对拉/段任务
+// 记的是"pull:{taskID}:{phase}"而非裸ID — 6小时回收判定要把拉/段母任务也算作"在跑",
+// 否则活跃中的母任务会被误回pending触发重复切段)
+func hbPullRunning(parts []string, id string) bool {
+	pre := "pull:" + id + ":"
+	for _, p := range parts {
+		if strings.HasPrefix(p, pre) {
+			return true
+		}
+	}
+	return false
 }
 
 // finishScanning 节点上报state=done/failed/stopped → 更新PG任务状态
@@ -961,7 +1193,9 @@ func finishScanning(ctx context.Context, rdb *redis.Client) {
 			db.Exec(`UPDATE tasks SET status='scanning' WHERE id=$1`, t.id)
 		case "done":
 			db.Exec(`UPDATE tasks SET status='done', finished_at=now() WHERE id=$1`, t.id)
-			notifyTaskDone(t.id) // webhook任务完成通知
+			if !opts.Seg { // v80 段子任务不单独推送完成通知, 母任务收尾统一推一次
+				notifyTaskDone(t.id) // webhook任务完成通知
+			}
 			settleTask(ctx, rdb, t.id)
 		case "failed":
 			db.Exec(`UPDATE tasks SET status='failed', finished_at=now() WHERE id=$1`, t.id)
@@ -976,7 +1210,8 @@ func finishScanning(ctx context.Context, rdb *redis.Client) {
 // settleTask 任务终态统一回收: 进度hash/状态键/ETA采样/通知去重条目。
 // 这些key没有TTL, 不清就永久留在Redis和内存map里随任务数线性堆积。
 func settleTask(ctx context.Context, rdb *redis.Client, id string) {
-	rdb.Del(ctx, cluster.TaskStatePrefix+id, cluster.ProgressPrefix+id, "task:pull:phase2total:"+id, cluster.PullLivePrefix+id)
+	rdb.Del(ctx, cluster.TaskStatePrefix+id, cluster.ProgressPrefix+id, "task:pull:phase2total:"+id, cluster.PullLivePrefix+id,
+		cluster.SegTotalKey(id), cluster.SegDoneKey(id), cluster.SegTargetsKey(id), "task:segwait:"+id) // v80: 段计数/目标/安全阀键
 	forgetETA(id)
 	forgetLiveHedge(id)
 	ForgetTask(id)
@@ -1021,6 +1256,30 @@ func pullTaskDone(ctx context.Context, rdb *redis.Client, id string) {
 	}
 	// 在途批次收尾核查(100%不丢): 离线节点扣着的批次等reclaim重灌, 不能判空推进
 	if procPendingFor(ctx, rdb, id, all, now) {
+		return
+	}
+	// v80 段任务完成判定: 段队列空+段计数done>=total → 收尾(节点每完成一段INCR, 成败都算)
+	if opts.Seg {
+		if qlen := pullQLen(ctx, rdb, id); qlen > 0 {
+			return
+		}
+		done, _ := rdb.Get(ctx, cluster.SegDoneKey(id)).Int()
+		total, _ := rdb.Get(ctx, cluster.SegTotalKey(id)).Int()
+		if total > 0 && done >= total {
+			segFinalize(ctx, rdb, id)
+			return
+		}
+		// 段丢失安全阀: 队列空+无人在跑但done<total(旧版节点误吞SEGMENT工作项/计数INCR丢失)
+		// — 宽限10个tick(50s)后强收尾, 未跑的段子任务行置stopped, 防任务永久挂起
+		k := "task:segwait:" + id
+		if n, _ := rdb.Incr(ctx, k).Result(); n < 10 {
+			rdb.Expire(ctx, k, 10*time.Minute)
+			return
+		}
+		rdb.Del(ctx, k)
+		db.Exec(`UPDATE tasks SET status='stopped', finished_at=now() WHERE id LIKE $1 || '-s%' AND status IN ('queued','scanning')`, id)
+		gologger.Warning().Msgf("段计数缺失强收尾(疑似旧版节点吞段或INCR丢失): %s done=%d total=%d", id, done, total)
+		segFinalize(ctx, rdb, id)
 		return
 	}
 	// 阶段推进: map(测绘)→ports(端口+Web探针)→deep(深度)→done。

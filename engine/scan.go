@@ -273,6 +273,13 @@ func RunScan(ctx context.Context) error {
 		}
 		ipPort = utils.RemoveDuplicateElement(ipPort)
 	}
+	// v4.2.2 banned-retry(net): 登记端口扫描开放端口(ip:port, 含用户显式ip:port目标) —
+	// 网络层封堵检测前提: 这些端口当时探到开放(网络通), 后续Web探针连不上才是
+	// "出口IP被目标防火墙封堵"而非"本来就没开"(判定逻辑见engine/banned.go net分支)。
+	// deep阶段工作项(URL批)不经过本行, 网络层自动旁路只走应用层
+	for _, each := range ipPort {
+		NoteOpenIPPort(each)
+	}
 
 	if cancelled(ctx) {
 		return ctx.Err()
@@ -298,7 +305,9 @@ func RunScan(ctx context.Context) error {
 	urls = utils.RemoveDuplicateElement(urls)
 
 	ReportStage("webprobe")
-	httpx.CallHTTPx(urls, http.UrlCallBack,
+	// v4.2.2 banned-retry: Web探针回调包一层封禁探测(banAwareCb) —
+	// pull模式下出口IP被目标WAF封禁(连续封禁信号达阈值)时上报master换IP重扫, 消灭漏报
+	httpx.CallHTTPx(urls, banAwareCb(http.UrlCallBack),
 		structs.GlobalConfig.HTTPProxy,
 		structs.GlobalConfig.WebThreads,
 		structs.GlobalConfig.WebTimeout)
@@ -377,7 +386,7 @@ func RunScan(ctx context.Context) error {
 			ReportProgress("dirbrute", atomic.AddInt64(&dirDone, 1), int64(len(checkURLs)))
 		}
 		httpx.DirBrute(checkURLs,
-			dirCb,
+			banAwareCb(dirCb), // v4.2.2 banned-retry: 目录探测回调包一层封禁探测
 			structs.GlobalConfig.HTTPProxy,
 			structs.GlobalConfig.WebThreads,
 			structs.GlobalConfig.WebTimeout)
@@ -467,7 +476,8 @@ func runDeepPhase(ctx context.Context) error {
 		ReportProgress("webprobe", atomic.AddInt64(&probeDone, 1), int64(len(urls)))
 	}
 	// URL灌入Web探针回调(注册进GlobalURLMap, 指纹/目录/PoC都以它为输入源)
-	httpx.CallHTTPx(urls, probeCb,
+	// v4.2.2 banned-retry: Web探针回调包一层封禁探测(与RunScan同口径, 见engine/banned.go)
+	httpx.CallHTTPx(urls, banAwareCb(probeCb),
 		structs.GlobalConfig.HTTPProxy,
 		structs.GlobalConfig.WebThreads,
 		structs.GlobalConfig.WebTimeout)
@@ -505,7 +515,7 @@ func runDeepPhase(ctx context.Context) error {
 			ReportProgress("dirbrute", atomic.AddInt64(&dirDone, 1), int64(len(checkURLs)))
 		}
 		httpx.DirBrute(checkURLs,
-			dirCb,
+			banAwareCb(dirCb), // v4.2.2 banned-retry: 目录探测回调包一层封禁探测
 			structs.GlobalConfig.HTTPProxy,
 			structs.GlobalConfig.WebThreads,
 			structs.GlobalConfig.WebTimeout)
