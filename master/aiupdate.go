@@ -147,10 +147,21 @@ func aiLLMConfig() (apiURL, apiKey, model string, ok bool) {
 	return
 }
 
-// callLLM POST {ai_api_url}/chat/completions, 60s超时, 返回choices[0].message.content
+// callLLM POST {ai_api_url}/chat/completions(读settings配置), 60s超时, 返回choices[0].message.content
 func callLLM(prompt string) (string, error) {
 	apiURL, apiKey, model, ok := aiLLMConfig()
 	if !ok {
+		return "", fmt.Errorf("大模型未配置(ai_api_url/ai_api_key/ai_model)")
+	}
+	return callLLMWith(apiURL, apiKey, model, prompt)
+}
+
+// callLLMWith 显式配置版(P2-4: test接口用body带来的配置试连, 不落库; 流水线仍走callLLM读settings)
+func callLLMWith(apiURL, apiKey, model, prompt string) (string, error) {
+	apiURL = strings.TrimSuffix(strings.TrimSpace(apiURL), "/")
+	apiKey = strings.TrimSpace(apiKey)
+	model = strings.TrimSpace(model)
+	if apiURL == "" || apiKey == "" || model == "" {
 		return "", fmt.Errorf("大模型未配置(ai_api_url/ai_api_key/ai_model)")
 	}
 	body, _ := marshalJSON(map[string]interface{}{
@@ -582,29 +593,30 @@ func handleAIUpdateProgress(c *gin.Context) {
 		"msg": msg, "report": report, "stats": stats, "log": aiLogTail(id, 30)})
 }
 
-// handleAIUpdateTest POST /api/ai-update/test: 用当前settings(或顺带保存body里的AI配置后)调LLM发"回复OK"
+// handleAIUpdateTest POST /api/ai-update/test: 调LLM发"回复OK"验证连通
+// P2-4: body带来的配置只用于本次测试, 一律不写settings(消除"测连通性顺带把半截配置落库"的副作用),
+// 缺项按 局部变量(body)>settings 回落; 要持久化请走PUT /api/settings
 func handleAIUpdateTest(c *gin.Context) {
-	// 可选body: 设置页"保存并测试"一次请求搞定; 均为空则直接用当前settings测
 	var req struct {
-		AIApiURL      string `json:"ai_api_url"`
-		AIApiKey      string `json:"ai_api_key"`
-		AIModel       string `json:"ai_model"`
-		AIUpdateHours string `json:"ai_update_hours"`
+		AIApiURL string `json:"ai_api_url"`
+		AIApiKey string `json:"ai_api_key"`
+		AIModel  string `json:"ai_model"`
 	}
 	_ = c.BindJSON(&req) // 空body放行
+	// 局部变量优先级 body > settings: body带了哪项就用哪项, 没带的回落已保存值
+	apiURL := getSetting("ai_api_url")
+	apiKey := getSetting("ai_api_key")
+	model := getSetting("ai_model")
 	if v := strings.TrimSpace(req.AIApiURL); v != "" {
-		putSetting("ai_api_url", strings.TrimSuffix(v, "/"))
+		apiURL = v
 	}
 	if v := strings.TrimSpace(req.AIApiKey); v != "" {
-		putSetting("ai_api_key", v)
+		apiKey = v
 	}
 	if v := strings.TrimSpace(req.AIModel); v != "" {
-		putSetting("ai_model", v)
+		model = v
 	}
-	if v := strings.TrimSpace(req.AIUpdateHours); v != "" {
-		putSetting("ai_update_hours", v)
-	}
-	rep, err := callLLM("回复OK")
+	rep, err := callLLMWith(apiURL, apiKey, model, "回复OK")
 	if err != nil {
 		c.JSON(200, gin.H{"ok": false, "error": err.Error()})
 		return

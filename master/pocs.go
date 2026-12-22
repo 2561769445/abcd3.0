@@ -235,8 +235,15 @@ func buildPocFilter(c *gin.Context) (string, []interface{}) {
 
 func handleListPocs(c *gin.Context) {
 	where, args := buildPocFilter(c)
+	// v79.3 分页clamp(P2-1): page=0/负数会算出负OFFSET直接打穿PG报500, clamp写法照handleListPocMappings
 	page, _ := atoiDefault(c.Query("page"), 1)
+	if page < 1 {
+		page = 1
+	}
 	ps, _ := atoiDefault(c.Query("page_size"), 50)
+	if ps < 1 {
+		ps = 50
+	}
 	if ps > 500 {
 		ps = 500
 	}
@@ -277,7 +284,10 @@ var (
 )
 
 func handlePocStats(c *gin.Context) {
-	// singleflight: 持锁重建(压测F3 — 无锁版本100并发过期瞬间全部穿透打穿PG)
+	// singleflight持锁重建 + stale-while-revalidate(P2-3): PG极端慢时不让后续stats请求在锁上无限排队堆goroutine
+	//   新鲜缓存(30s)直接回; 缓存过期/不存在时TryLock抢重建权——
+	//   抢到: 本请求重建(查询失败的残缺结果不写缓存, 下个请求重试);
+	//   抢不到: 有人正在重建——有旧缓存(哪怕过期)立即回旧值不排队; 无缓存(冷启动)最多等15s, 超时503放弃
 	pocStatsMu.Lock()
 	if pocStatsCache != nil && time.Since(pocStatsCacheAt) < 30*time.Second {
 		cached := pocStatsCache
@@ -285,7 +295,41 @@ func handlePocStats(c *gin.Context) {
 		c.JSON(200, cached)
 		return
 	}
+	pocStatsMu.Unlock()
+
+	if !pocStatsMu.TryLock() {
+		// 锁被占=有人正在重建: stale-while-revalidate, 直接回上一份旧缓存不排队
+		pocStatsMu.Lock()
+		cached := pocStatsCache
+		pocStatsMu.Unlock()
+		if cached != nil {
+			c.JSON(200, cached)
+			return
+		}
+		// 冷启动无任何缓存: 有限等待重建者完成(15s), 到点放弃
+		deadline := time.Now().Add(15 * time.Second)
+		for time.Now().Before(deadline) {
+			time.Sleep(200 * time.Millisecond)
+			if pocStatsMu.TryLock() {
+				cached := pocStatsCache
+				pocStatsMu.Unlock()
+				if cached != nil {
+					c.JSON(200, cached)
+					return
+				}
+				break // 重建者失败退出且没写缓存: 放弃本请求, 下个请求重试重建
+			}
+		}
+		c.JSON(503, gin.H{"error": "stats busy"})
+		return
+	}
+	// 重建路径: 持锁到函数尾(快路径已Unlock后return, 无defer冲突)
 	defer pocStatsMu.Unlock()
+	// 双检: 抢到锁的瞬间可能刚好有前一个重建者完成
+	if pocStatsCache != nil && time.Since(pocStatsCacheAt) < 30*time.Second {
+		c.JSON(200, pocStatsCache)
+		return
+	}
 	out := gin.H{}
 	rows, _ := db.Query(`SELECT poc_type, count(*) FROM pocs GROUP BY poc_type`)
 	m := gin.H{}
@@ -324,18 +368,28 @@ func handlePocStats(c *gin.Context) {
 	}
 	out["by_source"] = m3
 	var total, enabled int
-	db.QueryRow(`SELECT count(*) FROM pocs`).Scan(&total)
+	// P2-3b: 总数查询失败=DB不可用, total键不写 -> 下方"缺total不缓存"判定生效(下次请求重试)
+	totalOK := db.QueryRow(`SELECT count(*) FROM pocs`).Scan(&total) == nil
 	db.QueryRow(`SELECT count(*) FROM pocs WHERE enabled=1`).Scan(&enabled)
-	out["total"] = total
-	out["enabled"] = enabled
+	if totalOK {
+		out["total"] = total
+		out["enabled"] = enabled
+	}
 	// 映射覆盖统计(v76d): 有映射才会被引擎跑(workflow组合模板自身无需挂, 不计入未映射)
 	mset := mappedTemplateSet()
 	var mappedCnt, wfCnt int
 	db.QueryRow(`SELECT count(*) FROM pocs WHERE template_id = ANY($1)`, pqArray(idsOfSet(mset))).Scan(&mappedCnt)
 	db.QueryRow(`SELECT count(*) FROM pocs WHERE poc_type LIKE '%workflow%'`).Scan(&wfCnt)
-	out["mapped"] = mappedCnt
-	out["unmapped"] = total - mappedCnt - wfCnt
-	out["workflows"] = wfCnt
+	if totalOK { // unmapped依赖total, DB报错不猜
+		out["mapped"] = mappedCnt
+		out["unmapped"] = total - mappedCnt - wfCnt
+		out["workflows"] = wfCnt
+	}
+	// P2-3b: 查询失败的残缺结果(空map/缺total键)只回当前结果不写缓存, 防坏数据占坑30秒
+	if len(out) == 0 || out["total"] == nil {
+		c.JSON(200, out)
+		return
+	}
 	pocStatsCache = out
 	pocStatsCacheAt = time.Now()
 	c.JSON(200, out)

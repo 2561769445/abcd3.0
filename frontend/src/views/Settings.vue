@@ -80,9 +80,10 @@
           <el-button :loading="aiTesting" @click="testAI">测试连通</el-button>
         </el-form-item>
       </el-form>
+      <p style="color:var(--muted);font-size:11px;margin:0 0 10px">提示: 清空任一 AI 配置输入框(地址 / Key / 模型名 / 间隔)后点「保存全部」即可清除该配置。</p>
       <div v-if="aiRunning || aiProgress > 0" style="display:flex;align-items:center;gap:12px;margin:2px 0 10px">
-        <el-progress :percentage="aiProgress" :stroke-width="14" striped :striped-flow="aiRunning" style="flex:1" />
-        <span class="mono" style="color:#00d4aa;min-width:110px;text-align:right">{{ aiStep || '等待中' }}</span>
+        <el-progress :percentage="aiProgress" :stroke-width="14" striped :striped-flow="aiRunning" :status="aiFailed ? 'exception' : undefined" style="flex:1" />
+        <span class="mono" :style="(aiFailed ? 'color:#f87171' : 'color:#00d4aa') + ';min-width:110px;text-align:right'">{{ aiStep || '等待中' }}</span>
       </div>
       <div ref="logBox" class="mono" style="background:#0b0f14;border:1px solid var(--line);border-radius:6px;height:200px;overflow-y:auto;padding:10px;color:#7ee787;line-height:1.6">
         <div v-if="!aiLog.length" style="color:#4b5f7a">日志区 — 启动AI智能更新后实时输出…</div>
@@ -119,7 +120,7 @@ const form = reactive({ hunter_key: '', fofa_key: '', quake_key: '', poc_auto_de
 const aiForm = reactive({ ai_api_url: '', ai_api_key: '', ai_model: '' })
 const aiHours = ref(0)
 const aiTesting = ref(false), aiStarting = ref(false)
-const aiRunning = ref(false), aiStep = ref(''), aiProgress = ref(0)
+const aiRunning = ref(false), aiFailed = ref(false), aiStep = ref(''), aiProgress = ref(0)
 const aiLog = ref([]), lastReport = ref('')
 const logBox = ref(null)
 let aiTimer = null
@@ -144,6 +145,9 @@ async function loadSettings() {
 onMounted(() => { loadSettings(); pollAI(false) })
 onUnmounted(stopPoll)
 
+// 空值 → __CLEAR__(后端契约: 识别后写空串, 实现 AI 配置可清除)
+function clearOrVal(v) { return v === '' ? '__CLEAR__' : v }
+
 async function save() {
   saving.value = true
   try {
@@ -152,10 +156,10 @@ async function save() {
       ...form,
       poc_auto_deploy: form.poc_auto_deploy ? '1' : '0',
       poc_auto_general: form.poc_auto_general ? '1' : '0',
-      ai_api_url: aiForm.ai_api_url.trim(),
-      ai_api_key: aiForm.ai_api_key.trim(),
-      ai_model: aiForm.ai_model.trim(),
-      ai_update_hours: String(aiHours.value == null ? 0 : aiHours.value)
+      ai_api_url: clearOrVal(aiForm.ai_api_url.trim()),
+      ai_api_key: clearOrVal(aiForm.ai_api_key.trim()),
+      ai_model: clearOrVal(aiForm.ai_model.trim()),
+      ai_update_hours: (aiHours.value == null || aiHours.value === '') ? '__CLEAR__' : String(aiHours.value)
     })
     ElMessage.success('已保存, 全节点即配即用')
   } catch { ElMessage.error('保存失败') } finally { saving.value = false }
@@ -165,9 +169,13 @@ async function save() {
 async function testAI() {
   aiTesting.value = true
   try {
-    await save()
-    const r = await api.post('/ai-update/test', {}, { timeout: 30000 })
-    if (r && r.ok) ElMessage.success('连通正常: ' + (r.reply || 'OK'))
+    // 只测不落库: 当前表单配置随 body 直传, 保存需用户手动点「保存全部」
+    const r = await api.post('/ai-update/test', {
+      ai_api_url: aiForm.ai_api_url.trim(),
+      ai_api_key: aiForm.ai_api_key.trim(),
+      ai_model: aiForm.ai_model.trim()
+    }, { timeout: 30000 })
+    if (r && r.ok) ElMessage.success('连通正常: ' + (r.reply || 'OK') + ' (仅测试未保存, 保存后才生效)')
     else ElMessage.error((r && r.error) || '测试失败, 请检查API地址/Key/模型名')
   } catch (e) {
     ElMessage.error(e?.response?.data?.error || '测试失败, 请检查API地址/Key/模型名')
@@ -181,6 +189,7 @@ async function startAI() {
     const r = await api.post('/ai-update/start')
     if (r && r.ok) {
       aiRunning.value = true
+      aiFailed.value = false
       aiStep.value = '启动中'
       aiProgress.value = 0
       aiLog.value = []
@@ -203,6 +212,7 @@ function stopPoll() {
 
 function applyProgress(r) {
   aiRunning.value = !!r.running
+  aiFailed.value = false
   if (r.step) aiStep.value = r.step
   if (typeof r.progress === 'number') aiProgress.value = Math.max(0, Math.min(100, Math.round(r.progress)))
   if (Array.isArray(r.log) && r.log.length) aiLog.value = r.log
@@ -222,6 +232,7 @@ async function pollAI(isTick) {
   aiRunning.value = false
   if (r && r.status === 'failed') { // 失败行: 明确报错, 不误报"已完成"
     if (Array.isArray(r.log) && r.log.length) aiLog.value = r.log
+    aiFailed.value = true // 进度条置为异常态(红), 不再呈"进行中"
     if (wasRunning) {
       aiStep.value = '失败'
       ElMessage.error('AI智能更新失败: ' + ((r && r.msg) || '未知原因'))
@@ -231,6 +242,7 @@ async function pollAI(isTick) {
   if (r && r.report) {
     const firstShow = r.report !== lastReport.value
     lastReport.value = r.report
+    aiFailed.value = false
     if (Array.isArray(r.log) && r.log.length) aiLog.value = r.log
     if (wasRunning) {
       aiProgress.value = 100

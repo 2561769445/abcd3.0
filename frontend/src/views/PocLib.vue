@@ -134,8 +134,8 @@
       <!-- ============ Tab4: 指纹映射 ============ -->
       <el-tab-pane label="指纹映射" name="mappings">
         <div class="toolbar">
-          <el-input v-model="mq" placeholder="搜索 指纹 / POC / 备注" clearable style="width:230px" @keyup.enter="loadMappings" />
-          <el-button type="primary" @click="loadMappings">查询</el-button>
+          <el-input v-model="mq" placeholder="搜索 指纹 / POC / 备注" clearable style="width:230px" @keyup.enter="searchMappings" />
+          <el-button type="primary" @click="searchMappings">查询</el-button>
           <el-button type="success" plain @click="mapDlg = true">添加映射</el-button>
           <el-button plain @click="builtinDlg = true">内置映射参考</el-button>
           <span class="count-tip">共 {{ mappingTotal }} 条自定义映射 · 分发时自动同步到节点 workflow.yaml</span>
@@ -175,6 +175,9 @@
               </template>
             </el-table-column>
           </el-table>
+          <div style="display:flex;justify-content:flex-end;padding:10px 4px">
+            <el-pagination v-model:current-page="mappingPage" :page-size="200" :total="mappingTotal" layout="total, prev, pager, next, jumper" @current-change="loadMappings" />
+          </div>
         </div>
       </el-tab-pane>
 
@@ -581,14 +584,16 @@ function fillTpl(kind) {
 }
 
 // ---- Tab4 指纹映射 ----
-const mappings = ref([]), mq = ref(''), mappingTotal = ref(0)
+const mappings = ref([]), mq = ref(''), mappingTotal = ref(0), mappingPage = ref(1)
 const mapDlg = ref(false), builtinDlg = ref(false), builtinQ = ref(''), builtinRows = ref([])
 const mapForm = reactive({ id: 0, finger: '', types: ['root'], pocs: [], remark: '' })
 const pocOptions = ref([]), pocSearching = ref(false)
 
+function searchMappings() { mappingPage.value = 1; loadMappings() }
+
 async function loadMappings() {
   try {
-    const r = await api.get('/poc_mappings', { params: { search: mq.value, page: 1, page_size: 200 } })
+    const r = await api.get('/poc_mappings', { params: { search: mq.value, page: mappingPage.value, page_size: 200 } })
     mappings.value = r?.rows || []
     mappingTotal.value = r?.total || 0
   } catch { mappings.value = []; mappingTotal.value = 0 }

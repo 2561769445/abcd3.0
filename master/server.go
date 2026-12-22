@@ -1116,6 +1116,15 @@ func putSetting(k, v string) {
 		ON CONFLICT (key) DO UPDATE SET value=EXCLUDED.value, updated_at=now()`, k, v)
 }
 
+// aiSettingValue P2-4: AI配置清空哨兵——空串语义是"不修改"没法表达清空,
+// 前端清空按钮传__CLEAR__, 这里翻译成空串落库; 其余值原样返回
+func aiSettingValue(v string) string {
+	if v == "__CLEAR__" {
+		return ""
+	}
+	return v
+}
+
 // syncAPIConfigRedis 测绘key变更后生成api-config.yaml写Redis, 节点执行任务前拉取覆盖本地
 func syncAPIConfigRedis() {
 	yml := ""
@@ -1175,18 +1184,19 @@ func handlePutSettings(c *gin.Context) {
 		if req.PocAutoGeneral != "" {
 			putSetting("poc_auto_general", req.PocAutoGeneral)
 		}
-		// AI智能更新配置(v79): 只在非空时覆盖, 旧前端不带这些字段不受影响
+		// AI智能更新配置(v79): 非空才覆盖, 空串忽略(旧前端不带这些字段不受影响)
+		// P2-4: __CLEAR__哨兵=清空(写空串), 走aiSettingValue翻译
 		if req.AIApiURL != "" {
-			putSetting("ai_api_url", strings.TrimSuffix(req.AIApiURL, "/"))
+			putSetting("ai_api_url", aiSettingValue(strings.TrimSuffix(req.AIApiURL, "/")))
 		}
 		if req.AIApiKey != "" {
-			putSetting("ai_api_key", req.AIApiKey)
+			putSetting("ai_api_key", aiSettingValue(req.AIApiKey))
 		}
 		if req.AIModel != "" {
-			putSetting("ai_model", req.AIModel)
+			putSetting("ai_model", aiSettingValue(req.AIModel))
 		}
 		if req.AIUpdateHours != "" {
-			putSetting("ai_update_hours", req.AIUpdateHours)
+			putSetting("ai_update_hours", aiSettingValue(req.AIUpdateHours))
 		}
 	}
 	syncAPIConfigRedis()
