@@ -638,7 +638,7 @@ func collectHeartbeat() cluster.Heartbeat {
 		Name:    opt.nodeName,
 		IP:      localIP(),
 		OS:      runtime.GOOS + "/" + runtime.GOARCH,
-		Version: "abcd-node-3.0",
+		Version: "abcd-node-4.0",
 		CPUPercent: cpu,
 		MemPercent: mem,
 		Ts:      time.Now().Unix(),

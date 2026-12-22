@@ -104,7 +104,6 @@
           </el-select>
         </el-form-item>
         <el-form-item label="常用开关">
-          <el-checkbox v-model="form.options.subdomain">子域名枚举</el-checkbox>
           <el-checkbox v-model="form.options.tcp_ping">TCP存活探测</el-checkbox>
           <el-checkbox v-model="form.options.skip_host_discovery">跳过存活探测(禁ping,全部当存活)</el-checkbox>
           <el-checkbox v-model="form.options.no_poc">只收集不测漏</el-checkbox>
@@ -157,9 +156,9 @@
               <el-col :span="8"><el-form-item label="爆破凭证" label-width="82px"><el-input v-model="form.options.username_password" placeholder="admin : password" size="small" /></el-form-item></el-col>
               <el-col :span="24">
                 <el-form-item label="功能开关" label-width="82px">
+                  <el-checkbox v-model="form.options.sub_brute" size="small">子域爆破(DNS字典)</el-checkbox>
+                  <el-checkbox v-model="form.options.sub_finder" size="small">SubFinder被动收集</el-checkbox>
                   <el-checkbox v-model="form.options.no_icmp_ping" size="small">禁ICMP</el-checkbox>
-                  <el-checkbox v-model="form.options.no_subdomain_brute" size="small">禁子域爆破</el-checkbox>
-                  <el-checkbox v-model="form.options.no_subfinder" size="small">禁SubFinder</el-checkbox>
                   <el-checkbox v-model="form.options.allow_cdn" size="small">扫CDN资产</el-checkbox>
                   <el-checkbox v-model="form.options.local_domain" size="small">允许内网解析</el-checkbox>
                   <el-checkbox v-model="form.options.no_host_bind" size="small">禁Host绑定探测</el-checkbox>
@@ -256,7 +255,7 @@ const exportAll = async r => {
     ElMessage.success(`已生成聚合报告(${r._subs.length}个子任务合并一份)`)
   } catch (err) { ElMessage.error('导出失败: ' + (err?.response?.data?.error || '超时')) }
 }
-const emptyOptions = () => ({ subdomain: false, tcp_ping: false, skip_host_discovery: false, no_icmp_ping: false, no_poc: false, no_dir_search: false, no_golang_poc: false, no_brute: false, port_scan_type: 'syn', no_port: '', tcp_scan_threads: 0, syn_scan_threads: 0, port_scan_timeout: 0, web_threads: 0, web_timeout: 0, nmap_threads: 0, golang_poc_threads: 0, subdomain_brute_threads: 0, http_proxy: '', severity: '', exclude_tags: '', poc_name: '', username_password: '', no_subdomain_brute: false, no_subfinder: false, allow_cdn: false, local_domain: false, no_host_bind: false, disable_general_poc: false, no_interactsh: false, adaptive_tcp: false, findre: false, js: false, oss: false, xray: false, xscan: false, hunter: false, fofa: false, quake: false, low_perception_mode: false, only_ip_port: false, mode: '', hunter_page_size: 0, hunter_max_page: 0 })
+const emptyOptions = () => ({ subdomain: false, sub_brute: false, sub_finder: false, tcp_ping: false, skip_host_discovery: false, no_icmp_ping: false, no_poc: false, no_dir_search: false, no_golang_poc: false, no_brute: false, port_scan_type: 'syn', no_port: '', tcp_scan_threads: 0, syn_scan_threads: 0, port_scan_timeout: 0, web_threads: 0, web_timeout: 0, nmap_threads: 0, golang_poc_threads: 0, subdomain_brute_threads: 0, http_proxy: '', severity: '', exclude_tags: '', poc_name: '', username_password: '', no_subdomain_brute: false, no_subfinder: false, allow_cdn: false, local_domain: false, no_host_bind: false, disable_general_poc: false, no_interactsh: false, adaptive_tcp: false, findre: false, js: false, oss: false, xray: false, xscan: false, hunter: false, fofa: false, quake: false, low_perception_mode: false, only_ip_port: false, mode: '', hunter_page_size: 0, hunter_max_page: 0 })
 const uploading = ref(false)
 const uploadedTargets = ref([]) // 文件上传的去重目标(与textarea手动输入合并)
 // textarea显示: 文件目标超500条时折叠预览(浏览器渲染保护), 实际提交用完整数组
@@ -319,7 +318,7 @@ const applyPreset = v => {
     o.no_dir_search = false; o.no_poc = false
     o.web_threads = 300; o.web_timeout = 10
     // 已精简: 子域爆破(11.4万字典最慢)/JS敏感信息/findre/OSS 不再默认开, 需要时在开关里手动勾
-    o.subdomain = false; o.js = false; o.findre = false; o.oss = false
+    o.subdomain = false; o.sub_brute = false; o.sub_finder = false; o.js = false; o.findre = false; o.oss = false
     presetTip.value = '全端口65535+目录爆破+指纹驱动PoC(workflow映射表精准匹配) — 已精简提速: 去掉子域爆破/JS/findre/OSS(要就在下方"高级选项"里手动勾选); SYN 20k为实测最优'
   } else if (v === 'corp') {
     form.ports = ''
@@ -343,6 +342,10 @@ async function save() {
   let manual = form.targets.split('\n').map(s => s.trim()).filter(Boolean)
   let targets = [...new Set([...uploadedTargets.value, ...manual])]
   if (!targets.length) return ElMessage.warning('请输入目标或上传目标文件')
+  // 子域双正向开关 → 后端三字段组合(subdomain总开关+两个no反向), 两项独立互不牵连
+  form.options.subdomain = !!(form.options.sub_brute || form.options.sub_finder)
+  form.options.no_subdomain_brute = !form.options.sub_brute
+  form.options.no_subfinder = !form.options.sub_finder
   // 单位收集模式: 公司名 -> 鹰图icp语法直查(引擎原样传Hunter API), 自动限定近一年数据
   if (preset.value === 'corp') {
     const before = new Date().toISOString().slice(0, 10)

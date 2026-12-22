@@ -32,3 +32,5 @@ deploy/watch_pull_v65.py
 deploy/secrets_v*.txt
 deploy/conv_ehole.py
 deploy/bigtest*.bin
+abcd_linux
+master/config/ehole_finger.yaml.*.bak
