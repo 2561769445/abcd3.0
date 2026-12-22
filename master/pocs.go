@@ -376,9 +376,12 @@ func handlePocStats(c *gin.Context) {
 		out["enabled"] = enabled
 	}
 	// 映射覆盖统计(v76d): 有映射才会被引擎跑(workflow组合模板自身无需挂, 不计入未映射)
+	// v80: mapped计数改查refs(一行一引用+idx_pmr_tid索引), JOIN pocs保持"库里存在才算"语义(防悬空refs把unmapped算负)
 	mset := mappedTemplateSet()
 	var mappedCnt, wfCnt int
-	db.QueryRow(`SELECT count(*) FROM pocs WHERE template_id = ANY($1)`, pqArray(idsOfSet(mset))).Scan(&mappedCnt)
+	db.QueryRow(`SELECT count(DISTINCT r.template_id) FROM poc_mapping_refs r
+		JOIN pocs p ON p.template_id = r.template_id
+		WHERE r.template_id = ANY($1)`, pqArray(idsOfSet(mset))).Scan(&mappedCnt)
 	db.QueryRow(`SELECT count(*) FROM pocs WHERE poc_type LIKE '%workflow%'`).Scan(&wfCnt)
 	if totalOK { // unmapped依赖total, DB报错不猜
 		out["mapped"] = mappedCnt
@@ -1048,6 +1051,179 @@ func normMappingTypes(items []string) string {
 	return joinList(out)
 }
 
+// ---------- 映射存储拆表(v80): 权威关系入 poc_mapping_refs, pocs列退役为展示缓存 ----------
+//
+// 设计缺陷根治: 旧 poc_mappings.pocs 单行逗号串可超长(如WooCommerce一行几MB), 导致
+//   ① 管理页行级体积巨大 ② mapped统计 WHERE template_id=ANY(大数组)慢 ③ 列表接口曾28.8MB。
+// 新架构:
+//   poc_mapping_refs(mapping_id, template_id) 一行一引用 + 双索引 —— 全部读/写权威关系都走它;
+//   poc_mappings.pocs 降级为「展示缓存」: <=50个存全量逗号串(与旧格式一致), >50个存
+//   前50个ID + "|N=总数"截断标记, 供管理页行内快速预览。不建外键, 删除级联由应用层维护。
+
+// pocDisplayLimit pocs展示缓存列保留的模板ID个数上限(超过则截断+计数标记)
+const pocDisplayLimit = 50
+
+// displayPocs 生成pocs展示缓存串: <=50个存全量(前端零适配), >50个存 前50个+"|N=总数"
+func displayPocs(ids []string, total int) string {
+	if total <= pocDisplayLimit {
+		return joinList(ids)
+	}
+	return joinList(ids) + "|N=" + itoa(total)
+}
+
+// splitDisplayPocs 解析pocs展示缓存串: 去掉"|N=总数"截断标记后按逗号拆(旧全量逗号串同样兼容)
+func splitDisplayPocs(s string) []string {
+	if i := strings.Index(s, "|N="); i >= 0 {
+		s = s[:i]
+	}
+	return splitList(s)
+}
+
+// insertMappingRefs 分批(500条/批)写入refs, ON CONFLICT按(mapping_id,template_id)去重
+func insertMappingRefs(tx *sql.Tx, mappingID int64, ids []string) error {
+	uniq := splitList(joinList(ids)) // trim+去重
+	const batch = 500
+	for i := 0; i < len(uniq); i += batch {
+		end := i + batch
+		if end > len(uniq) {
+			end = len(uniq)
+		}
+		// unnest展开数组一条语句插一批, 避免逐行EXEC的网络往返
+		if _, err := tx.Exec(`INSERT INTO poc_mapping_refs (mapping_id, template_id)
+			SELECT $1, x FROM unnest($2::text[]) AS t(x)
+			ON CONFLICT (mapping_id, template_id) DO NOTHING`,
+			mappingID, pq.Array(uniq[i:end])); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// refreshMappingDisplay 把pocs展示缓存列刷成截断串(前50个ID+|N=总数)。
+// 数据只从refs取(count+前50), 不整表拉回内存; 必须与refs写入同事务调用保证一致性。
+func refreshMappingDisplay(tx *sql.Tx, mappingID int64) {
+	var cnt int
+	if err := tx.QueryRow(`SELECT count(*) FROM poc_mapping_refs WHERE mapping_id=$1`, mappingID).Scan(&cnt); err != nil {
+		return
+	}
+	q := `SELECT template_id FROM poc_mapping_refs WHERE mapping_id=$1 ORDER BY id`
+	if cnt > pocDisplayLimit {
+		q += fmt.Sprintf(` LIMIT %d`, pocDisplayLimit)
+	}
+	frows, err := tx.Query(q, mappingID)
+	if err != nil {
+		return
+	}
+	var ids []string
+	for frows.Next() {
+		var t string
+		if frows.Scan(&t) == nil {
+			ids = append(ids, t)
+		}
+	}
+	frows.Close()
+	tx.Exec(`UPDATE poc_mappings SET pocs=$2 WHERE id=$1`, mappingID, displayPocs(ids, cnt))
+}
+
+// ensureMappingRefsMigrated 惰性触发一次性迁移(幂等: DDL失败下次调用重试, 行级失败记日志继续)
+var (
+	mappingRefsMu   sync.Mutex
+	mappingRefsDone bool
+)
+
+func ensureMappingRefsMigrated() {
+	mappingRefsMu.Lock()
+	defer mappingRefsMu.Unlock()
+	if mappingRefsDone {
+		return
+	}
+	if migratePocMappingRefs() {
+		mappingRefsDone = true
+	}
+}
+
+// migratePocMappingRefs 旧pocs超长逗号串 → poc_mapping_refs 拆表迁移(自动/幂等/可断点续跑)。
+// 返回false=表DDL失败(下次调用重试); true=DDL就绪(个别行级失败仅记日志, 进程重启后按行续跑)。
+//
+// 部署安全: 升级前由部署者手动执行备份(代码不做自动备份):
+//
+//	CREATE TABLE poc_mappings_backup_v42 AS SELECT * FROM poc_mappings;
+//
+// 回滚(如需): DROP TABLE IF EXISTS poc_mapping_refs;
+//	UPDATE poc_mappings m SET pocs=b.pocs FROM poc_mappings_backup_v42 b WHERE m.id=b.id;
+//
+// 迁移实现: 按行游标处理「pocs非空且尚无refs」的行, 单行一次只取一份(几MB行不撑内存),
+// 每行一个事务(refs插入+pocs列截断改写同事务原子提交), 中途崩溃重启自动续跑未完成行。
+func migratePocMappingRefs() bool {
+	// DDL(IF NOT EXISTS幂等, 新装空库同样安全; 不外键约束避免删除顺序耦合)
+	for _, s := range []string{
+		`CREATE TABLE IF NOT EXISTS poc_mapping_refs (
+			id BIGSERIAL PRIMARY KEY,
+			mapping_id BIGINT NOT NULL,
+			template_id TEXT NOT NULL,
+			UNIQUE (mapping_id, template_id)
+		)`,
+		`CREATE INDEX IF NOT EXISTS idx_pmr_tid ON poc_mapping_refs(template_id)`,
+		`CREATE INDEX IF NOT EXISTS idx_pmr_mid ON poc_mapping_refs(mapping_id)`,
+	} {
+		if _, err := db.Exec(s); err != nil {
+			stdLog("[poc-mapping-migrate] refs表DDL失败(下次调用重试): %v", err)
+			return false
+		}
+	}
+	// 待迁移行id(只取id, 控制内存; 大pocs串在逐行阶段才取)
+	var ids []int64
+	rows, err := db.Query(`SELECT id FROM poc_mappings WHERE pocs <> '' AND NOT EXISTS
+		(SELECT 1 FROM poc_mapping_refs r WHERE r.mapping_id = poc_mappings.id)`)
+	if err != nil {
+		stdLog("[poc-mapping-migrate] 待迁移行查询失败(下次调用重试): %v", err)
+		return false
+	}
+	for rows.Next() {
+		var id int64
+		if rows.Scan(&id) == nil {
+			ids = append(ids, id)
+		}
+	}
+	rows.Close()
+	migrated, refTotal := 0, 0
+	for _, id := range ids {
+		var pocs string
+		if err := db.QueryRow(`SELECT pocs FROM poc_mappings WHERE id=$1`, id).Scan(&pocs); err != nil {
+			continue
+		}
+		tids := splitDisplayPocs(pocs)
+		if len(tids) == 0 {
+			db.Exec(`UPDATE poc_mappings SET pocs='' WHERE id=$1`, id) // 纯逗号空壳顺手清掉
+			continue
+		}
+		tx, err := db.Begin()
+		if err != nil {
+			stdLog("[poc-mapping-migrate] 开事务失败(下次调用重试): %v", err)
+			return false
+		}
+		if err := insertMappingRefs(tx, id, tids); err != nil {
+			tx.Rollback()
+			stdLog("[poc-mapping-migrate] mapping#%d refs写入失败, 跳过该行: %v", id, err)
+			continue
+		}
+		refreshMappingDisplay(tx, id) // 同事务内把pocs列改写为截断展示格式
+		if err := tx.Commit(); err != nil {
+			stdLog("[poc-mapping-migrate] mapping#%d 提交失败, 跳过该行: %v", id, err)
+			continue
+		}
+		migrated++
+	}
+	if migrated > 0 {
+		if err := db.QueryRow(`SELECT count(*) FROM poc_mapping_refs`).Scan(&refTotal); err == nil {
+			stdLog("[poc-mapping-migrate] 映射迁移完成: %d行→累计%d条refs", migrated, refTotal)
+		} else {
+			stdLog("[poc-mapping-migrate] 映射迁移完成: %d行", migrated)
+		}
+	}
+	return true
+}
+
 func handleListPocMappings(c *gin.Context) {
 	where := "WHERE 1=1"
 	args := []interface{}{}
@@ -1066,6 +1242,7 @@ func handleListPocMappings(c *gin.Context) {
 	}
 	var total int
 	db.QueryRow(`SELECT count(*) FROM poc_mappings `+where, args...).Scan(&total)
+	ensureMappingRefsMigrated()
 	q := `SELECT id,finger,types,pocs,COALESCE(remark,''),enabled,created_at,updated_at
 		FROM poc_mappings `+where+fmt.Sprintf(` ORDER BY updated_at DESC LIMIT %d OFFSET %d`, size, (page-1)*size)
 	rows, err := db.Query(q, args...)
@@ -1078,21 +1255,95 @@ func handleListPocMappings(c *gin.Context) {
 	for rows.Next() {
 		var m PocMappingRow
 		if err := rows.Scan(&m.ID, &m.Finger, &m.Types, &m.Pocs, &m.Remark, &m.Enabled, &m.CreatedAt, &m.UpdatedAt); err == nil {
-			m.PocCount = len(splitList(m.Pocs))
 			out = append(out, m)
+		}
+	}
+	rows.Close()
+	if len(out) == 0 {
+		c.JSON(200, gin.H{"page": page, "page_size": size, "total": total, "rows": out})
+		return
+	}
+	// v80: PocCount权威值改从refs聚合拿本页全部mapping_id的计数(单条GROUP BY, 杜绝每行N+1)
+	pageIDs := make([]string, 0, len(out))
+	for _, m := range out {
+		pageIDs = append(pageIDs, itoa(int(m.ID)))
+	}
+	cntBy := map[int64]int{}
+	if crows, err := db.Query(`SELECT mapping_id, count(*) FROM poc_mapping_refs
+		WHERE mapping_id = ANY($1::bigint[]) GROUP BY mapping_id`, pq.Array(pageIDs)); err == nil {
+		for crows.Next() {
+			var mid int64
+			var cnt int
+			if crows.Scan(&mid, &cnt) == nil {
+				cntBy[mid] = cnt
+			}
+		}
+		crows.Close()
+	}
+	for i := range out {
+		if v, ok := cntBy[out[i].ID]; ok {
+			out[i].PocCount = v
+		} else {
+			out[i].PocCount = len(splitDisplayPocs(out[i].Pocs)) // 迁移未跑/失败的兜底: 按展示串解析
+		}
+	}
+	// full=1: 编辑对话框专用——从refs回填完整模板ID清单(截断展示串不可用于编辑回填, 否则保存会把大映射截成前50个)
+	if c.Query("full") == "1" {
+		if frows, err := db.Query(`SELECT mapping_id, template_id FROM poc_mapping_refs
+			WHERE mapping_id = ANY($1::bigint[]) ORDER BY mapping_id, id`, pq.Array(pageIDs)); err == nil {
+			byID := map[int64][]string{}
+			for frows.Next() {
+				var mid int64
+				var tid string
+				if frows.Scan(&mid, &tid) == nil {
+					byID[mid] = append(byID[mid], tid)
+				}
+			}
+			frows.Close()
+			for i := range out {
+				if v, ok := byID[out[i].ID]; ok {
+					out[i].Pocs = joinList(v)
+					out[i].PocCount = len(v)
+				}
+			}
 		}
 	}
 	c.JSON(200, gin.H{"page": page, "page_size": size, "total": total, "rows": out})
 }
 
 // validateMappingPocs 校验模板ID是否在POC库中存在, 返回缺失列表(不阻塞, 供前端提示)
+// v80: 改单次批量ANY查询(旧版逐个count是N+1, 大映射上万条会把PG打爆)。
+// 注意: 校验对象始终是POC库(pocs表)而非refs——刚写入的pocs必然已在refs里, 用refs校验会永远返回空失去意义。
 func validateMappingPocs(pocs []string) []string {
+	uniq := splitList(joinList(pocs))
+	if len(uniq) == 0 {
+		return nil
+	}
+	yamlNames := make([]string, 0, len(uniq))
+	for _, p := range uniq {
+		yamlNames = append(yamlNames, p+".yaml")
+	}
+	rows, err := db.Query(`SELECT COALESCE(NULLIF(template_id,''), name) FROM pocs
+		WHERE template_id = ANY($1) OR name = ANY($1) OR name = ANY($2)`,
+		pq.Array(uniq), pq.Array(yamlNames))
+	if err != nil {
+		return nil // 查询失败不猜缺失
+	}
+	hit := map[string]bool{}
+	for rows.Next() {
+		var v string
+		if rows.Scan(&v) == nil {
+			hit[v] = true
+			// 命中键可能是name(带目录/后缀), 归一化成裸模板ID再比对
+			base := path.Base(v)
+			hit[base] = true
+			hit[strings.TrimSuffix(strings.TrimSuffix(base, ".yaml"), ".yml")] = true
+		}
+	}
+	rows.Close()
 	var missing []string
-	for _, p := range pocs {
-		var cnt int
-		db.QueryRow(`SELECT count(*) FROM pocs WHERE template_id=$1 OR name=$2 OR name=$3`,
-			p, p, p+".yaml").Scan(&cnt)
-		if cnt == 0 {
+	for _, p := range uniq {
+		if !hit[p] {
 			missing = append(missing, p)
 		}
 	}
@@ -1103,33 +1354,64 @@ func upsertMapping(finger string, types string, pocs string, remark string) erro
 	if strings.TrimSpace(finger) == "" {
 		return fmt.Errorf("指纹名不能为空")
 	}
-	_, err := db.Exec(`INSERT INTO poc_mappings (finger,types,pocs,remark,enabled)
-		VALUES ($1,$2,$3,$4,1)
-		ON CONFLICT (finger) DO UPDATE SET types=EXCLUDED.types, pocs=EXCLUDED.pocs,
-		remark=EXCLUDED.remark, updated_at=now()`, finger, types, pocs, remark)
-	return err
+	ensureMappingRefsMigrated()
+	ids := splitList(pocs)
+	tx, err := db.Begin()
+	if err != nil {
+		return err
+	}
+	// upsert映射行拿id(enabled冲突时不覆盖, 保留原启用状态, 与旧行为一致)
+	var mappingID int64
+	if err := tx.QueryRow(`INSERT INTO poc_mappings (finger,types,pocs,remark,enabled)
+		VALUES ($1,$2,'',$3,1)
+		ON CONFLICT (finger) DO UPDATE SET types=EXCLUDED.types, remark=EXCLUDED.remark, updated_at=now()
+		RETURNING id`, finger, types, remark).Scan(&mappingID); err != nil {
+		tx.Rollback()
+		return err
+	}
+	// 权威关系全量重写: 清旧refs→插新refs→刷新pocs展示缓存列(同事务原子)
+	if _, err := tx.Exec(`DELETE FROM poc_mapping_refs WHERE mapping_id=$1`, mappingID); err != nil {
+		tx.Rollback()
+		return err
+	}
+	if err := insertMappingRefs(tx, mappingID, ids); err != nil {
+		tx.Rollback()
+		return err
+	}
+	refreshMappingDisplay(tx, mappingID)
+	return tx.Commit()
 }
 
-// mergeMappingPocs 向已有指纹追加POC(一键上传场景); 不存在则创建
+// mergeMappingPocs 向已有指纹追加POC(一键上传场景); 不存在则创建。
+// v80: 追加走refs表ON CONFLICT去重(分批500), 不再拼接全量逗号串; pocs列只刷截断展示缓存。
 func mergeMappingPocs(finger string, types string, addPocs []string) error {
 	if strings.TrimSpace(finger) == "" || len(addPocs) == 0 {
 		return nil
 	}
-	var existTypes, existPocs string
-	err := db.QueryRow(`SELECT COALESCE(types,'root'),COALESCE(pocs,'') FROM poc_mappings WHERE finger=$1`, finger).
-		Scan(&existTypes, &existPocs)
+	ensureMappingRefsMigrated()
+	var mappingID int64
+	var existTypes string
+	err := db.QueryRow(`SELECT id, COALESCE(types,'root') FROM poc_mappings WHERE finger=$1`, finger).
+		Scan(&mappingID, &existTypes)
 	if err == sql.ErrNoRows {
 		return upsertMapping(finger, types, joinList(addPocs), "")
 	}
 	if err != nil {
 		return err
 	}
-	// types 取并集, pocs 追加去重
-	merged := append(splitList(existTypes), splitList(types)...)
-	mergedPocs := append(splitList(existPocs), addPocs...)
-	_, err = db.Exec(`UPDATE poc_mappings SET types=$1, pocs=$2, updated_at=now() WHERE finger=$3`,
-		joinList(merged), joinList(mergedPocs), finger)
-	return err
+	// types 取并集; pocs权威关系追加去重(旧版是全量串重拼, 几MB行整行读写已退役)
+	mergedTypes := joinList(append(splitList(existTypes), splitList(types)...))
+	tx, err := db.Begin()
+	if err != nil {
+		return err
+	}
+	if err := insertMappingRefs(tx, mappingID, addPocs); err != nil {
+		tx.Rollback()
+		return err
+	}
+	tx.Exec(`UPDATE poc_mappings SET types=$2, updated_at=now() WHERE id=$1`, mappingID, mergedTypes)
+	refreshMappingDisplay(tx, mappingID)
+	return tx.Commit()
 }
 
 func handleAddPocMapping(c *gin.Context) {
@@ -1159,7 +1441,10 @@ func handleUpdatePocMapping(c *gin.Context) {
 }
 
 func handleDeletePocMapping(c *gin.Context) {
-	db.Exec(`DELETE FROM poc_mappings WHERE id=$1`, c.Param("id"))
+	id := c.Param("id")
+	// v80: 无外键, 应用层维护级联——映射行与refs同步删
+	db.Exec(`DELETE FROM poc_mapping_refs WHERE mapping_id=$1`, id)
+	db.Exec(`DELETE FROM poc_mappings WHERE id=$1`, id)
 	c.JSON(200, gin.H{"ok": true})
 }
 
@@ -1320,8 +1605,12 @@ func toStringSlice(items []interface{}) []string {
 }
 
 // buildWorkflowYaml 生成节点磁盘workflow.yaml全量内容(enabled映射)
+// v80: 反查JOIN refs表拿全量模板ID(pocs列已退役为截断展示缓存, 不再可用)
 func buildWorkflowYaml() ([]byte, error) {
-	rows, err := db.Query(`SELECT finger,types,pocs FROM poc_mappings WHERE enabled=1`)
+	ensureMappingRefsMigrated()
+	rows, err := db.Query(`SELECT m.finger, COALESCE(m.types,'root'), r.template_id
+		FROM poc_mappings m JOIN poc_mapping_refs r ON r.mapping_id = m.id
+		WHERE m.enabled=1 ORDER BY m.finger, r.id`)
 	if err != nil {
 		return nil, err
 	}
@@ -1334,14 +1623,19 @@ func buildWorkflowYaml() ([]byte, error) {
 	ordered := map[string]mp{}
 	keys := []string{}
 	for rows.Next() {
-		var finger, types, pocs string
-		if rows.Scan(&finger, &types, &pocs) == nil && splitList(pocs) != nil {
-			m := mp{Finger: finger, Types: splitList(types), Pocs: splitList(pocs)}
-			if len(m.Types) == 0 {
-				m.Types = []string{"root"}
+		var finger, types, tid string
+		if rows.Scan(&finger, &types, &tid) == nil {
+			m, ok := ordered[finger]
+			if !ok {
+				m = mp{Finger: finger, Types: splitList(types)}
+				if len(m.Types) == 0 {
+					m.Types = []string{"root"}
+				}
+				ordered[finger] = m
+				keys = append(keys, finger)
 			}
+			m.Pocs = append(m.Pocs, tid) // r.id升序=插入顺序, 与旧split顺序等价
 			ordered[finger] = m
-			keys = append(keys, finger)
 		}
 	}
 	if len(keys) == 0 {
@@ -1388,22 +1682,23 @@ func loadBuiltinMapped() {
 	})
 }
 
-// mappedTemplateSet 当前全部已映射模板ID(自定义映射 + 内置映射)
+// mappedTemplateSet 当前全部已映射模板ID(自定义映射(enabled) + 内置映射)
+// v80: 改查refs表DISTINCT(索引直查, 不再解析pocs超长逗号串); JOIN保留enabled=1语义
 func mappedTemplateSet() map[string]bool {
 	loadBuiltinMapped()
 	set := make(map[string]bool, len(builtinMappedSet))
 	for k := range builtinMappedSet {
 		set[k] = true
 	}
-	rows, err := db.Query(`SELECT pocs FROM poc_mappings WHERE enabled=1`)
+	ensureMappingRefsMigrated()
+	rows, err := db.Query(`SELECT DISTINCT r.template_id FROM poc_mapping_refs r
+		JOIN poc_mappings m ON m.id = r.mapping_id WHERE m.enabled=1`)
 	if err == nil {
 		defer rows.Close()
 		for rows.Next() {
-			var pocs string
-			if rows.Scan(&pocs) == nil {
-				for _, p := range splitList(pocs) {
-					set[p] = true
-				}
+			var tid string
+			if rows.Scan(&tid) == nil {
+				set[tid] = true
 			}
 		}
 	}
@@ -1740,9 +2035,12 @@ func buildFingerYaml() ([]byte, error) {
 		}
 	}
 	// 2) poc-*生成指纹(与映射同名成对)
+	// v80: poc-%反查JOIN refs表(旧版(','||pocs||',') LIKE对几MB逗号串逐行匹配已退役)
+	ensureMappingRefsMigrated()
 	rows, err := db.Query(`SELECT p.template_id, p.tags, p.content FROM pocs p
-		JOIN poc_mappings m ON m.finger LIKE 'poc-%' AND (',' || m.pocs || ',') LIKE ('%,' || p.template_id || ',%')
-		WHERE p.template_id <> ''`)
+		JOIN poc_mapping_refs r ON r.template_id = p.template_id
+		JOIN poc_mappings m ON m.id = r.mapping_id
+		WHERE m.finger LIKE 'poc-%' AND p.template_id <> ''`)
 	if err == nil {
 		collected := map[string][]string{}
 		for rows.Next() {

@@ -162,8 +162,8 @@
                 <span v-if="row.poc_count <= 5">
                   <el-tag v-for="p in row.pocs.split(',')" :key="p" size="small" class="mono" style="margin:1px 3px 1px 0">{{ p }}</el-tag>
                 </span>
-                <el-tooltip v-else :content="row.pocs" placement="top">
-                  <span><el-tag size="small" class="mono">{{ row.pocs.split(',')[0] }}</el-tag> +{{ row.poc_count - 1 }} 个…</span>
+                <el-tooltip v-else :content="pocsPreview(row)" placement="top">
+                  <span><el-tag size="small" class="mono">{{ (row.pocs || '').split(',')[0].split('|N=')[0] }}</el-tag> +{{ row.poc_count - 1 }} 个…</span>
                 </el-tooltip>
               </template>
             </el-table-column>
@@ -598,10 +598,32 @@ async function loadMappings() {
     mappingTotal.value = r?.total || 0
   } catch { mappings.value = []; mappingTotal.value = 0 }
 }
-function editMap(row) {
-  Object.assign(mapForm, { id: row.id, finger: row.finger, types: row.types.split(','), pocs: row.pocs.split(','), remark: row.remark })
-  pocOptions.value = mapForm.pocs
+// v80 映射拆表适配: pocs列是截断展示缓存(>50个时以|N=总数结尾, 权威清单在refs表)
+// 行内预览串: 去掉|N=计数标记, 大映射追加"完整清单见分发workflow.yaml"提示
+function pocsPreview(row) {
+  const s = row.pocs || ''
+  if (!s.includes('|N=')) return s
+  const total = (s.match(/\|N=(\d+)$/) || [])[1]
+  return s.split('|N=')[0] + ` …(预览前50个/共${total || row.poc_count}个, 完整清单见分发workflow.yaml)`
+}
+async function editMap(row) {
+  Object.assign(mapForm, { id: row.id, finger: row.finger, types: row.types.split(','), pocs: [], remark: row.remark })
+  pocOptions.value = []
   mapDlg.value = true
+  // 截断串不能直接回填编辑框(保存会把大映射截成前50个丢数据): 带|N=标记时从refs拉全量清单回填
+  if ((row.pocs || '').includes('|N=')) {
+    try {
+      const r = await api.get('/poc_mappings', { params: { search: row.finger, full: 1 } })
+      const full = (r?.rows || []).find(x => x.id === row.id)
+      if (full && full.pocs) {
+        mapForm.pocs = full.pocs.split(',').filter(Boolean)
+        pocOptions.value = [] // 大映射(上万条)不塞下拉选项会卡死弹窗, 选项走远程搜索
+      }
+    } catch {}
+  } else {
+    mapForm.pocs = (row.pocs || '').split(',').filter(Boolean)
+    pocOptions.value = mapForm.pocs
+  }
 }
 async function saveMap() {
   if (!mapForm.finger.trim()) return ElMessage.warning('指纹名不能为空')
